@@ -1,448 +1,398 @@
-/**
- * 离线验证 po0-whitelist.js：假的 $httpClient + 假的 Po0 后端（GET 快照 / POST add 的
- * 幂等、固定槽位、FIFO 淘汰、429），不访问网络、不写真实白名单。
- *
- *   node flclash-module/harness.mjs
- */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { Script, createContext } from "node:vm";
 
-import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
+const moduleScript = new Script(readFileSync(new URL("./po0-whitelist.js", import.meta.url), "utf8"));
+const moduleText = file => readFileSync(new URL(file, import.meta.url), "utf8");
+const KEY = "po0.whitelist.state.v2";
+const MINUTE = 60000;
+const HOURS_6 = 360 * MINUTE;
+const START = Date.UTC(2026, 11, 10);
+const TOKEN = "pgnfw_offline_fixture";
+const DEFAULT_ENDPOINT = "https://124.221.69.228";
+const CUSTOM_ENDPOINT = "https://firewall.example.invalid:9443";
+const api = origin => origin + "/api/firewall/" + TOKEN;
+const API = api(DEFAULT_ENDPOINT);
+const IPIP = "https://myip.ipip.net";
+const DNSPOD = "http://ipv4.ddnspod.com";
+const IP = "223.5.5.18";
+const NET = "223.5.5.0/24";
+const OTHER = "223.6.6.0/24";
+const geo = (ip = IP, area = "中国 浙江 杭州") => "当前 IP：" + ip + "  来自于：" + area;
+const snapshot = (whitelist = [], currentIp = IP, limit = 6) => ({ enabled: true, currentIp, limit, whitelist });
+const row = (slot, ip = NET) => ({ slot, ip });
+const response = (body, status = 200, headers = {}) => ({
+  body: typeof body === "string" ? body : JSON.stringify(body), status, headers
+});
 
-const here = dirname(fileURLToPath(import.meta.url));
-const source = await readFile(join(here, 'po0-whitelist.js'), 'utf8');
-
-const TOKEN = 'pgnfw_TEST';
-const ENDPOINT = 'https://po0.test';
-
-/** 假的 Po0：按 po0fw 的服务端语义——按来源 /24 幂等加白，坑满 FIFO 淘汰最旧。 */
-function backend(overrides = {}, faults = {}) {
-  const state = {
-    enabled: true,
-    currentIp: '203.0.113.0/24',
-    limit: 5,
-    whitelist: [],
-    seq: 0,
-    ...overrides,
-  };
-  const requests = [];
-  const snapshot = () => ({
-    enabled: state.enabled,
-    currentIp: state.currentIp,
-    limit: state.limit,
-    whitelist: state.whitelist.map((row) => ({ ip: row.ip, slot: row.slot })),
-  });
-  const reply = (status, body, headers = {}) => ({ status, headers, body: JSON.stringify(body) });
-  const find = (ip) => state.whitelist.find((row) => row.ip === ip);
-  const freeSlot = () => {
-    for (let slot = 0; slot < state.limit; slot += 1) {
-      if (!state.whitelist.some((row) => row.slot === slot)) {
-        return slot;
-      }
-    }
-    return null;
-  };
-  const place = (slot) => {
-    state.whitelist = state.whitelist.filter((row) => row.slot !== slot);
-    state.whitelist.push({ ip: state.currentIp, slot, seq: (state.seq += 1) });
-  };
+function fixture(replies = {}, endpoint = DEFAULT_ENDPOINT) {
+  const baseUrl = api(endpoint);
+  const storage = new Map();
+  const calls = [];
+  const notes = [];
+  const logs = [];
+  const mocks = new Map(Object.entries({
+    ["GET " + IPIP]: response(geo()),
+    ["GET " + DNSPOD]: response(" 223.5.5.19\r\n"),
+    ["GET " + baseUrl]: response(snapshot()),
+    ["POST " + baseUrl + "/add?slot=4"]: response(snapshot([row(4)])),
+    ["POST " + baseUrl + "/add"]: response(snapshot([row(2)])),
+    ...replies
+  }));
+  let now = START;
 
   return {
-    state,
-    requests,
-    handle(method, url) {
-      requests.push(`${method} ${url}`);
-      if (state.mode === '429') {
-        return { status: 429, headers: { 'retry-after': '60' }, body: '' };
+    calls, notes, logs, mocks,
+    state: () => JSON.parse(storage.get(KEY)),
+    advance: ms => { now += ms; },
+    async run(args = {}, expectedHttp = true) {
+      let argument = args;
+      if (typeof args !== "string") {
+        const { token = TOKEN, ...settings } = args;
+        const params = { trigger: "network-changed", slot: "4", recheck: "30", ...settings, token };
+        argument = Object.entries(params).map(([key, value]) => key + "=" + value).join("&");
       }
-      if (faults[method]) {
-        return faults[method];
-      }
-      const base = `${ENDPOINT}/api/firewall/${TOKEN}`;
-      if (method === 'get' && url === base) {
-        return reply(200, snapshot());
-      }
-      if (method === 'post' && url === `${base}/add`) {
-        if (state.enabled && !find(state.currentIp)) {
-          let slot = freeSlot();
-          if (slot === null || state.whitelist.length >= state.limit) {
-            // 坑满：按最早写入淘汰一条，这正是 po0fw 的自愈来源。
-            const oldest = [...state.whitelist].sort((a, b) => a.seq - b.seq)[0];
-            slot = oldest.slot === null ? (freeSlot() ?? 0) : oldest.slot;
-            state.whitelist = state.whitelist.filter((row) => row !== oldest);
-          }
-          place(slot);
+      const done = [];
+      const invalid = [];
+      const requests = [];
+      const client = method => (options, callback) => {
+        const route = method + " " + options.url;
+        requests.push(route);
+        calls.push(route);
+        if (options.policy !== "DIRECT" || options.timeout !== 10000 || options["auto-redirect"] !== false ||
+            !mocks.has(route)) {
+          invalid.push("Unexpected request or HTTP options");
         }
-        return reply(200, snapshot());
-      }
-      if (method === 'post' && url.startsWith(`${base}/add?slot=`)) {
-        const slot = Number(url.slice(`${base}/add?slot=`.length));
-        if (!state.enabled) {
-          return reply(200, snapshot());
-        }
-        const covered = find(state.currentIp);
-        if (covered && covered.slot !== slot) {
-          return reply(409, { error: 'covered' });
-        }
-        const occupied = state.whitelist.some((row) => row.slot === slot);
-        if (!occupied && state.whitelist.length >= state.limit) {
-          return reply(400, { error: 'full' });
-        }
-        if (state.mode !== 'silent') {
-          place(slot);
-        }
-        return reply(200, snapshot());
-      }
-      return reply(404, { error: 'not found' });
-    },
-  };
-}
-
-function run({ argument, server, store = {} }) {
-  return new Promise((resolve) => {
-    const notifications = [];
-    const logs = [];
-    const log = (...args) => logs.push(args.map(String).join(' '));
-    const pending = new Set();
-    const context = vm.createContext({
-      $argument: argument,
-      console: { debug: log, info: log, log, warn: log, error: log },
-      $notification: { post: (title, subtitle, body) => notifications.push({ title, subtitle, body }) },
-      $persistentStore: {
-        read: (key) => (key in store ? store[key] : null),
-        write: (value, key) => {
-          store[key] = value;
-          return true;
+        const reply = mocks.get(route) || {};
+        queueMicrotask(() => callback(reply.error, { statusCode: reply.status, headers: reply.headers }, reply.body));
+      };
+      const context = createContext({
+        $argument: argument,
+        $httpClient: { get: client("GET"), post: client("POST") },
+        $persistentStore: {
+          read(key) { assert.equal(key, KEY); return storage.get(key) ?? null; },
+          write(value, key) { assert.equal(key, KEY); storage.set(key, value); return true; }
         },
-      },
-      $httpClient: {
-        get: (options, callback) => dispatch('get', options, callback),
-        post: (options, callback) => dispatch('post', options, callback),
-      },
-      $done: () => {
-        for (const timer of pending) {
-          clearTimeout(timer);
-        }
-        pending.clear();
-        resolve({ notifications, store, logs });
-      },
-    });
-
-    function dispatch(method, options, callback) {
-      const timer = setTimeout(() => {
-        pending.delete(timer);
-        const answer = server.handle(method, options.url);
-        if (answer.error) {
-          callback(answer.error);
-        } else {
-          callback(null, { status: answer.status, headers: answer.headers }, answer.body);
-        }
-      }, 1);
-      pending.add(timer);
+        $notification: { post(...fields) { notes.push(fields.join(" ")); } },
+        $done(value) { done.push(JSON.stringify(value)); },
+        Date: class extends Date { static now() { return now; } },
+        console: { log(...fields) { logs.push(fields.join(" ")); } }
+      });
+      moduleScript.runInContext(context);
+      await setImmediate();
+      assert.deepEqual(done, ["{}"]);
+      assert.deepEqual(invalid, []);
+      if (!expectedHttp) assert.equal(requests.length, 0);
+      const output = JSON.stringify([notes, logs, [...storage]]);
+      for (const secret of [TOKEN, DEFAULT_ENDPOINT, CUSTOM_ENDPOINT]) assert.equal(output.includes(secret), false);
+    },
+    expect(code, gets, posts) {
+      assert.equal(this.state().code, code);
+      assert.equal(calls.filter(call => call === "GET " + baseUrl).length, gets);
+      assert.equal(calls.filter(call => call.startsWith("POST ")).length, posts);
     }
-
-    vm.runInContext(source, context, { filename: 'po0-whitelist.js' });
-  });
-}
-
-let failures = 0;
-function check(name, condition, detail) {
-  if (condition) {
-    console.log(`  ok   ${name}`);
-    return;
-  }
-  failures += 1;
-  console.log(`  FAIL ${name}${detail === undefined ? '' : ` — ${JSON.stringify(detail)}`}`);
-}
-
-const arg = (token = TOKEN, slot = '0', endpoint = ENDPOINT, dry = 'false') =>
-  `${token}|${slot}|${endpoint}|${dry}`;
-
-console.log('1) 固定槽位空着 → 写进这一格');
-{
-  const server = backend();
-  const result = await run({ argument: arg(), server });
-  check('一次查询 + 一次写入', server.requests.length === 2, server.requests);
-  check('槽位 0 是当前 /24', server.state.whitelist.find((r) => r.slot === 0)?.ip === '203.0.113.0/24');
-  check('成功通知标题', result.notifications[0]?.title === '✓ Po0 已加白', result.notifications[0]);
-  check(
-    '正文用回读的实际槽位和出口',
-    result.notifications[0]?.body === '槽位 0 · 203.0.113.0/24',
-    result.notifications[0],
-  );
-}
-
-console.log('2) 槽位里已经是当前 /24 → 只读');
-{
-  const server = backend({ whitelist: [{ ip: '203.0.113.0/24', slot: 0, seq: 1 }], seq: 1 });
-  const result = await run({ argument: arg(), server });
-  check('只查询，不写', server.requests.length === 1, server.requests);
-  check('不通知', result.notifications.length === 0, result.notifications);
-}
-
-console.log('3) 槽位是旧网段 → 覆盖它');
-{
-  const server = backend({ whitelist: [{ ip: '198.51.100.0/24', slot: 0, seq: 1 }], seq: 1 });
-  await run({ argument: arg(), server });
-  check('槽位 0 换成当前 /24', server.state.whitelist.find((r) => r.slot === 0)?.ip === '203.0.113.0/24');
-  check('没有多出别的格子', server.state.whitelist.length === 1, server.state.whitelist);
-}
-
-console.log('4) 当前 /24 在别的槽位 → 不写，提示先删');
-{
-  const server = backend({ whitelist: [{ ip: '203.0.113.0/24', slot: 2, seq: 1 }], seq: 1 });
-  const result = await run({ argument: arg(TOKEN, '0'), server });
-  check('只查询，不写', server.requests.length === 1, server.requests);
-  check('提示已在槽位 2', result.notifications[0]?.body.includes('槽位 2'), result.notifications[0]);
-}
-
-console.log('5) 不填槽位（po0fw 默认模式）→ 缺失时 POST /add，服务端分配');
-{
-  const server = backend();
-  await run({ argument: arg(TOKEN, ''), server });
-  check('POST 不带 slot', server.requests[1] === `post ${ENDPOINT}/api/firewall/${TOKEN}/add`, server.requests);
-  check('被放进 0 号空位', server.state.whitelist.find((r) => r.ip === '203.0.113.0/24')?.slot === 0);
-}
-
-console.log('6) 不填槽位 + 已在名单 → 不写');
-{
-  const server = backend({ whitelist: [{ ip: '203.0.113.0/24', slot: 3, seq: 1 }], seq: 1 });
-  await run({ argument: arg(TOKEN, ''), server });
-  check('只查询，不写', server.requests.length === 1, server.requests);
-}
-
-console.log('7) 平台停用 → 不写');
-{
-  const server = backend({ enabled: false });
-  const result = await run({ argument: arg(), server });
-  check('没有 POST', server.requests.every((r) => r.startsWith('get ')), server.requests);
-  check('通知「暂停」', result.notifications[0]?.title.includes('暂停'), result.notifications[0]);
-}
-
-console.log('8) 429 → 按 Retry-After 退避，不写');
-{
-  const server = backend({ mode: '429' });
-  const result = await run({ argument: arg(), server });
-  const state = JSON.parse(result.store['po0.whitelist.state']);
-  check('没有 POST', server.requests.length === 1, server.requests);
-  check('退避约 60 秒', state.backoffUntil - Date.now() > 30 * 1000, state.backoffUntil - Date.now());
-}
-
-console.log('9) 退避期内再次触发 → 零请求');
-{
-  const server = backend();
-  const store = { 'po0.whitelist.state': JSON.stringify({ backoffUntil: Date.now() + 60000 }) };
-  const result = await run({ argument: arg(), server, store });
-  check('零请求', server.requests.length === 0, server.requests);
-  check('不通知', result.notifications.length === 0, result.notifications);
-}
-
-console.log('10) 写入没生效 → 不误报成功');
-{
-  const server = backend({ mode: 'silent' });
-  const result = await run({ argument: arg(), server });
-  check('通知「未生效」', result.notifications[0]?.title.includes('未生效'), result.notifications[0]);
-  check('白名单没变', server.state.whitelist.length === 0, server.state.whitelist);
-}
-
-console.log('11) 坑满 + 不钉槽位 → FIFO 挤掉最旧的，自愈成功');
-{
-  const server = backend({
-    limit: 2,
-    whitelist: [
-      { ip: '198.51.100.0/24', slot: 0, seq: 1 },
-      { ip: '198.51.101.0/24', slot: 1, seq: 2 },
-    ],
-    seq: 2,
-  });
-  const result = await run({ argument: arg(TOKEN, ''), server });
-  check('最旧的被挤掉', !server.state.whitelist.some((r) => r.ip === '198.51.100.0/24'), server.state.whitelist);
-  check('当前 /24 进名单', server.state.whitelist.some((r) => r.ip === '203.0.113.0/24'));
-  check('通知成功', result.notifications[0]?.title === '✓ Po0 已加白', result.notifications[0]);
-  check(
-    '正文带服务端实际分配的槽位',
-    result.notifications[0]?.body === '槽位 0 · 203.0.113.0/24',
-    result.notifications[0],
-  );
-}
-
-console.log('12) 坑满 + 钉了空槽位 → 400，如实报错');
-{
-  const server = backend({
-    limit: 3,
-    whitelist: [
-      { ip: '198.51.100.0/24', slot: 0, seq: 1 },
-      { ip: '198.51.101.0/24', slot: 1, seq: 2 },
-      { ip: '198.51.102.0/24', slot: null, seq: 3 },
-    ],
-    seq: 3,
-  });
-  const result = await run({ argument: arg(TOKEN, '2'), server });
-  check('发出写入', server.requests.length === 2, server.requests);
-  check('通知 HTTP 400', result.notifications[0]?.body.includes('400'), result.notifications[0]);
-}
-
-console.log('13) 槽位超出平台范围 → 不写');
-{
-  const server = backend({ limit: 5 });
-  const result = await run({ argument: arg(TOKEN, '9'), server });
-  check('只查询', server.requests.length === 1, server.requests);
-  check('提示 0–4', result.notifications[0]?.body.includes('0–4'), result.notifications[0]);
-}
-
-console.log('14) 粘贴完整链接 → 解析出服务器与 token');
-{
-  const server = backend();
-  const link = `${ENDPOINT}/api/firewall/${TOKEN}/add?slot=0`;
-  await run({ argument: `${link}|0|`, server });
-  check('请求打到链接里的服务器', server.requests[0] === `get ${ENDPOINT}/api/firewall/${TOKEN}`, server.requests);
-  check('写入成功', server.state.whitelist.find((r) => r.slot === 0)?.ip === '203.0.113.0/24');
-}
-
-console.log('15) 没填 token → 零请求');
-{
-  const server = backend();
-  const result = await run({ argument: arg(''), server });
-  check('零请求', server.requests.length === 0, server.requests);
-  check('提示未配置', result.notifications[0]?.title.includes('未配置'), result.notifications[0]);
-}
-
-console.log('16) 同一失败重复触发 → 6 小时内不重复通知');
-{
-  const server = backend({ enabled: false });
-  const store = {};
-  await run({ argument: arg(), server, store });
-  const second = await run({ argument: arg(), server, store });
-  check('第二次没有新通知', second.notifications.length === 0, second.notifications);
-}
-
-console.log('17) 当前 /24 在流动位、钉的是 0 → 不重复写，提示是流动位');
-{
-  const server = backend({ whitelist: [{ ip: '203.0.113.0/24', slot: null, seq: 1 }], seq: 1 });
-  const result = await run({ argument: arg(TOKEN, '0'), server });
-  check('只查询，不写', server.requests.length === 1, server.requests);
-  check('提示「流动位」', result.notifications[0]?.body.includes('流动位'), result.notifications[0]);
-}
-
-console.log('18) 只读模式（dry=true）→ 只报告，不写');
-{
-  const server = backend();
-  const result = await run({ argument: arg(TOKEN, '0', ENDPOINT, 'true'), server });
-  check('只查询，不写', server.requests.length === 1, server.requests);
-  check('白名单没变', server.state.whitelist.length === 0, server.state.whitelist);
-  check('只读预览标题', result.notifications[0]?.title === 'Po0 只读预览', result.notifications[0]);
-  check(
-    '预览说明未写入并给出计划槽位',
-    result.notifications[0]?.body === '未写入 · 槽位 0 · 203.0.113.0/24',
-    result.notifications[0],
-  );
-}
-
-console.log('19) 服务端把网段写成纯 IP → 仍按 /24 认作已在名单');
-{
-  const server = backend({ whitelist: [{ ip: '203.0.113.0', slot: null, seq: 1 }], seq: 1 });
-  const result = await run({ argument: arg(), server });
-  check('只查询，不写', server.requests.length === 1, server.requests);
-  check('按 /24 认作已在名单，提示在流动位', result.notifications[0]?.body.includes('流动位'), result.notifications[0]);
-}
-
-console.log('20) 按错误分类提示，保留 HTTP 状态码，保护错误详情');
-{
-  const privateUrl = `${ENDPOINT}/api/firewall/${TOKEN}/add?slot=0`;
-  const transport = (message) => ({ error: `${message} (fixture-only: ${privateUrl})` });
-  const http = (status) => ({ status, body: `fixture-only: ${privateUrl}` });
-  const cases = [
-    ['get', transport('invalid peer certificate: Expired'), 'TLS 证书已过期'],
-    ['get', transport('invalid peer certificate: ExpiredContext { time: 320, not_after: 300 }'), 'TLS 证书已过期'],
-    ['get', transport('invalid peer certificate: certificate expired: verification time 320 (UNIX)'), 'TLS 证书已过期'],
-    ['get', transport('InvalidCertificate(Expired)'), 'TLS 证书已过期'],
-    ['get', transport('invalid peer certificate: NotValidYetContext { time: 300, not_before: 320 }'), 'TLS 证书尚未生效'],
-    ['get', transport('invalid peer certificate: certificate not valid yet: verification time 300 (UNIX)'), 'TLS 证书尚未生效'],
-    ['get', transport('invalid peer certificate: NotValidForName'), 'TLS 证书验证失败'],
-    ['get', transport('invalid peer certificate: UnknownIssuer'), 'TLS 证书验证失败'],
-    ['get', transport('invalid peer certificate: ExpiredRevocationList'), 'TLS 证书验证失败'],
-    ['get', transport('the TLS handshake timed out'), 'TLS 握手超时'],
-    ['get', transport('peer is incompatible: Tls12NotOffered'), 'TLS 握手失败'],
-    ['get', transport('received fatal alert: InternalError'), 'TLS 通信失败'],
-    ['get', transport('no IP found for po0.test'), 'DNS 解析失败'],
-    ['get', transport('all DNS requests failed, first error: the TLS handshake timed out'), 'DNS 解析失败'],
-    ['get', transport('Network is unreachable (os error 101)'), '网络或主机不可达，请检查当前网络'],
-    ['get', transport('No route to host (os error 113)'), '网络或主机不可达，请检查当前网络'],
-    ['get', transport('Connection refused (os error 111)'), '连接被拒绝'],
-    ['get', transport('Connection reset by peer (os error 104)'), '连接中断'],
-    ['get', transport('the request timed out'), '请求超时'],
-    ['get', transport('Expired'), '连接失败，原因未明'],
-    ['get', transport(`error for ${privateUrl}/Expired`), '连接失败，原因未明'],
-    ['get', http(503), 'HTTP 503，服务端或网关异常'],
-    ['get', http(403), 'HTTP 403，请检查 token 和白名单权限'],
-    ['post', transport('the request timed out'), '请求超时', true],
-    ['post', http(502), 'HTTP 502，服务端或网关异常', true],
-    ['post', http(401), 'HTTP 401，请检查 token 和白名单权限'],
-    ['post', http(privateUrl), '未收到有效的 HTTP 响应', true],
-  ];
-  for (const [method, fault, reason, pending = false] of cases) {
-    const server = backend({}, { [method]: fault });
-    const result = await run({ argument: arg(), server });
-    const notification = result.notifications[0];
-    const methods = server.requests.map((request) => request.split(' ')[0]).join(',');
-    const title = pending ? 'Po0 自动加白待核验' : 'Po0 自动加白失败';
-    const suffix = method === 'get' ? '本次未写入。' : pending ? '下次查询时核验写入结果。' : '';
-    const output = JSON.stringify(result);
-    check(
-      `${method.toUpperCase()} ${reason}`,
-      methods === (method === 'get' ? 'get' : 'get,post') &&
-        server.state.whitelist.length === 0 &&
-        result.notifications.length === 1 && notification.title === title &&
-        notification.body.includes(reason) && notification.body.endsWith(suffix) &&
-        ![TOKEN, ENDPOINT, 'fixture-only'].some((privateText) => output.includes(privateText)),
-      { methods, result },
-    );
-  }
-}
-
-console.log('21) 同类查询故障的原始详情变化 → 仍按安全提示去重');
-{
-  const faults = { get: { error: 'no IP found for first.test' } };
-  const server = backend({}, faults);
-  const store = {};
-  const first = await run({ argument: arg(), server, store });
-  faults.get.error = 'all DNS requests failed, first error: dns exchange timed out';
-  const second = await run({ argument: arg(), server, store });
-  check('两次只查询，横幅仅显示一次', first.notifications.length === 1 &&
-    second.notifications.length === 0 && server.requests.length === 2 &&
-    server.requests.every((request) => request.startsWith('get ')));
-}
-
-console.log('22) 写入已生效但响应超时 → 下次触发先查询，避免重复写入');
-{
-  const server = backend();
-  const handle = server.handle;
-  server.handle = (method, url) => {
-    const answer = handle(method, url);
-    return method === 'post' ? { error: 'the request timed out' } : answer;
   };
-  const first = await run({ argument: arg(), server });
-  const second = await run({ argument: arg(), server, store: first.store });
-  check('先提示待核验，下次查询发现已加白', first.notifications[0]?.title === 'Po0 自动加白待核验' &&
-    second.notifications.length === 0 && server.state.whitelist.length === 1 &&
-    server.requests.map((request) => request.split(' ')[0]).join(',') === 'get,post,get');
 }
 
-console.log('23) 写入返回 429 → 沿用限流提示，下次触发仍在退避');
-{
-  const server = backend({}, { post: { status: 429, headers: { 'retry-after': '60' } } });
-  const first = await run({ argument: arg(), server });
-  const second = await run({ argument: arg(), server, store: first.store });
-  check('提示平台限流，两次运行合计一查一写', first.notifications[0]?.body === '平台限流，稍后自动重试' &&
-    second.notifications.length === 0 &&
-    server.requests.map((request) => request.split(' ')[0]).join(',') === 'get,post');
-}
+test("both modules have secure defaults, rule parity, and all triggers", () => {
+  const local = "./po0-whitelist.sgmodule";
+  const remote = "./po0-whitelist.remote.sgmodule";
+  const cdn = "https://cdn.jsdelivr.net/gh/yiyezq162/FuckPo0JiXian@main/flclash-module/po0-whitelist.js";
+  const text = moduleText(local);
+  assert.equal(moduleText(remote), text.replaceAll("script-path=po0-whitelist.js", "script-path=" + cdn));
+  assert.match(text, /^#!arguments=token:,slot:,mode:observe,forbid_slots:,endpoint:https:\/\/124\.221\.69\.228,every:2,recheck:30$/m);
+  for (const key of ["mode", "every", "recheck"]) assert.ok(text.includes(key + " = select,"));
+  assert.match(text, /^\[Rule\]\nIP-CIDR,124\.221\.69\.228\/32,DIRECT,no-resolve\nDOMAIN,myip\.ipip\.net,DIRECT\nDOMAIN,ipv4\.ddnspod\.com,DIRECT$/m);
+  assert.doesNotMatch(text, /^\[MITM\]|pgnfw_[\w-]+/m);
+  assert.match(text, /cronexp="\*\/\{\{\{every\}\}\} \* \* \* \*"/);
+  for (const trigger of ["cron", "network-changed", "engine-started"]) {
+    const line = text.split("\n").find(line => line.includes("trigger=" + trigger));
+    assert.ok(line?.includes("script-path=po0-whitelist.js, timeout=30"));
+    assert.ok(line.endsWith('&token={{{token}}}"'));
+  }
+});
 
-console.log('');
-if (failures === 0) {
-  console.log('全部场景通过，未访问网络，未写入任何真实白名单。');
-} else {
-  console.log(`${failures} 项失败`);
-  process.exitCode = 1;
-}
+test("default observe previews a slot write", async () => {
+  const f = fixture();
+  await f.run();
+  f.expect("WOULD_WRITE", 1, 0);
+});
+
+test("explicit slot writes and verifies the assigned slot", async () => {
+  const f = fixture();
+  await f.run({ mode: "write" });
+  f.expect("WROTE", 1, 1);
+  assert.equal(f.state().haltUntil, 0);
+});
+
+test("explicit case-insensitive FIFO writes without a slot even when full", async () => {
+  const whitelist = Array.from({ length: 6 }, (_, index) => row(index, "223.6." + index + ".0/24"));
+  const f = fixture({ ["GET " + API]: response(snapshot(whitelist)) });
+  await f.run({ mode: "write", slot: "FiFo" });
+  f.expect("WROTE", 1, 1);
+  assert.equal(f.calls.at(-1), "POST " + API + "/add");
+});
+
+test("FIFO leaves a covered exit untouched, including legacy rows", async () => {
+  for (const whitelist of [[row(4)], [NET]]) {
+    const f = fixture({ ["GET " + API]: response(snapshot(whitelist)) });
+    await f.run({ mode: "write", slot: "fifo" });
+    f.expect("OK_MATCH", 1, 0);
+  }
+});
+
+test("FIFO verifies currentIp and requires the exit in its returned list", async () => {
+  for (const result of [snapshot([row(2)], "223.5.5.19"), snapshot([])]) {
+    const f = fixture({ ["POST " + API + "/add"]: response(result) });
+    await f.run({ mode: "write", slot: "fifo" });
+    f.expect("VERIFY_FAIL", 1, 1);
+    assert.equal(f.state().haltUntil, START + HOURS_6);
+  }
+});
+
+test("opt-in forbidden slots accept commas or pipes and stop FIFO", async () => {
+  for (const [slot, forbid_slots] of [["4", "4|5"], ["4", "2, 4"], ["fifo", "5"]]) {
+    const f = fixture();
+    await f.run({ slot, mode: "write", forbid_slots }, false);
+    f.expect("BLOCKED_FORBIDDEN_SLOT", 0, 0);
+  }
+  const f = fixture();
+  await f.run({ mode: "write", forbid_slots: "2, 5" });
+  f.expect("WROTE", 1, 1);
+});
+
+test("custom endpoint is used for both API requests", async () => {
+  const f = fixture({}, CUSTOM_ENDPOINT);
+  await f.run({ mode: "write", endpoint: CUSTOM_ENDPOINT + "/" });
+  f.expect("WROTE", 1, 1);
+});
+
+test("pasted full URL supplies host and token, and query cannot override settings", async () => {
+  const f = fixture({}, CUSTOM_ENDPOINT);
+  await f.run({ mode: "write", endpoint: DEFAULT_ENDPOINT,
+    token: CUSTOM_ENDPOINT + "/api/firewall/" + TOKEN + "/add?slot=2&mode=observe" });
+  f.expect("WROTE", 1, 1);
+  assert.equal(f.calls.at(-1), "POST " + api(CUSTOM_ENDPOINT) + "/add?slot=4");
+});
+
+test("named settings accept a bare token before the other arguments", async () => {
+  const f = fixture();
+  await f.run("token=" + TOKEN + "&slot=4&mode=write");
+  f.expect("WROTE", 1, 1);
+});
+
+test("rendered module arguments preserve comma-separated protections", async () => {
+  const text = moduleText("./po0-whitelist.sgmodule");
+  const template = /^po0-check = .*argument="([^"]+)"$/m.exec(text)[1];
+  const fields = { mode: "write", slot: "4", endpoint: DEFAULT_ENDPOINT,
+    forbid_slots: "2, 4", recheck: "30", token: TOKEN };
+  const f = fixture();
+  await f.run(template.replace(/\{\{\{(\w+)\}\}\}/g, (_, key) => fields[key]), false);
+  f.expect("BLOCKED_FORBIDDEN_SLOT", 0, 0);
+});
+
+test("invalid endpoints fail before dispatch", async () => {
+  for (const endpoint of ["http://example.invalid", "https://user@example.invalid", "https://example.invalid/path"]) {
+    const f = fixture();
+    await f.run({ endpoint, mode: "write" }, false);
+    f.expect("BLOCKED_ENDPOINT", 0, 0);
+  }
+});
+
+test("legacy dry=true and dry=1 override write mode", async () => {
+  for (const dry of ["true", "1"]) {
+    const f = fixture();
+    await f.run({ mode: "write", dry });
+    f.expect("WOULD_WRITE", 1, 0);
+  }
+  const f = fixture({}, CUSTOM_ENDPOINT);
+  await f.run(TOKEN + "|4|" + CUSTOM_ENDPOINT + "|true");
+  f.expect("WOULD_WRITE", 1, 0);
+});
+
+test("blank, malformed, and out-of-range slots", async () => {
+  for (const slot of ["", "-1", "4.5", "x", "1e2", "9007199254740992"]) {
+    const f = fixture();
+    await f.run({ slot, mode: "write" }, false);
+    f.expect("BLOCKED_SLOT", 0, 0);
+  }
+  const f = fixture();
+  await f.run({ slot: "6", mode: "write" });
+  f.expect("BLOCKED_SLOT", 1, 0);
+});
+
+test("Global mode overseas exit and HK/Macao/Taiwan are rejected", async () => {
+  for (const place of ["美国 加州", "中国 香港", "中国 澳门", "中国 台湾"]) {
+    const f = fixture({ ["GET " + IPIP]: response(geo(IP, place)) });
+    await f.run({ mode: "write" });
+    f.expect("BLOCKED_NON_CN_EXIT", 0, 0);
+  }
+});
+
+test("mismatched probe networks", async () => {
+  const f = fixture({ ["GET " + DNSPOD]: response("223.5.6.18") });
+  await f.run({ mode: "write" });
+  f.expect("BLOCKED_PROBE_MISMATCH", 0, 0);
+});
+
+test("private or malformed probe result, or redirect", async () => {
+  for (const reply of [response("192.168.10.20"), response("223.5.5.256"), response("223.5.5.18 trailing"), response("", 301)]) {
+    const f = fixture({ ["GET " + DNSPOD]: reply });
+    await f.run({ mode: "write" });
+    f.expect("BLOCKED_EXIT_UNVERIFIED", 0, 0);
+  }
+});
+
+test("Po0 currentIp must match probe /24", async () => {
+  const f = fixture({ ["GET " + API]: response(snapshot([], OTHER)) });
+  await f.run({ mode: "write" });
+  f.expect("BLOCKED_EXIT_MISMATCH", 1, 0);
+});
+
+test("existing coverage in a different slot", async () => {
+  const f = fixture({ ["GET " + API]: response(snapshot([row(0)])) });
+  await f.run({ mode: "write" });
+  f.expect("OK_OTHER_SLOT", 1, 0);
+});
+
+test("matching unslotted row is left alone", async () => {
+  const f = fixture({ ["GET " + API]: response(snapshot([NET])) });
+  await f.run({ mode: "write" });
+  f.expect("SKIP_UNSLOTTED", 1, 0);
+});
+
+test("full table with empty target slot", async () => {
+  const list = [0, 1, 2, 3, 5].map(slot => row(slot, "223.6." + slot + ".0/24"));
+  const f = fixture({ ["GET " + API]: response(snapshot([...list, OTHER])) });
+  await f.run({ mode: "write" });
+  f.expect("BLOCKED_FULL", 1, 0);
+});
+
+test("wrong slot or changed raw currentIp halts writes for six hours", async () => {
+  for (const after of [snapshot([row(5)]), snapshot([row(4)], "223.5.5.19"), snapshot([row(4)], OTHER)]) {
+    const route = "POST " + API + "/add?slot=4";
+    const f = fixture({ [route]: response(after) });
+    await f.run({ mode: "write" });
+    f.expect("VERIFY_FAIL", 1, 1);
+    assert.equal(f.state().haltUntil, START + HOURS_6);
+    assert.ok(f.notes.some(note => note.includes("VERIFY_FAIL")));
+    f.advance(HOURS_6 - 1);
+    await f.run({ mode: "write" });
+    f.expect("HALTED", 2, 1);
+    f.advance(10000);
+    f.mocks.set(route, response(snapshot([row(4)])));
+    await f.run({ mode: "write" });
+    f.expect("WROTE", 3, 2);
+  }
+});
+
+test("429 Retry-After clamps seconds and HTTP dates, with zero requests during backoff", async () => {
+  for (const [header, wait] of [["1", MINUTE], [["120"], 2 * MINUTE], ["99999", HOURS_6],
+    [new Date(START + 3 * MINUTE).toUTCString(), 3 * MINUTE], ["invalid", 10 * MINUTE]]) {
+    const f = fixture({ ["GET " + API]: response("", 429, { "rEtRy-AfTeR": header }) });
+    await f.run({ mode: "write" });
+    f.expect("WAIT_429", 1, 0);
+    assert.equal(f.state().notBefore, START + wait);
+    f.advance(wait - 1);
+    await f.run({ trigger: "engine-started", mode: "write" }, false);
+    f.advance(1);
+    f.mocks.set("GET " + API, response(snapshot()));
+    await f.run();
+    f.expect("WOULD_WRITE", 2, 0);
+  }
+});
+
+test("POST 429 releases the provisional verification halt", async () => {
+  const route = "POST " + API + "/add?slot=4";
+  const f = fixture({ [route]: response("", 429, { "Retry-After": "60" }) });
+  await f.run({ mode: "write" });
+  f.expect("WAIT_429", 1, 1);
+  assert.equal(f.state().haltUntil, 0);
+  f.advance(MINUTE - 1);
+  await f.run({ mode: "write" }, false);
+  f.advance(1);
+  f.mocks.set(route, response(snapshot([row(4)])));
+  await f.run({ mode: "write" });
+  f.expect("WROTE", 2, 2);
+});
+
+test("failure backoff grows from 5 to 60 minutes; notifications deduplicate for six hours", async () => {
+  const f = fixture({ ["GET " + API]: response("", 503) });
+  let now = START;
+  for (const minutes of [5, 10, 20, 40, 60, 60]) {
+    await f.run();
+    assert.equal(f.state().nextTry, now + minutes * MINUTE);
+    f.advance(minutes * MINUTE - 1);
+    await f.run({}, false);
+    f.advance(1);
+    now += minutes * MINUTE;
+  }
+  assert.equal(f.notes.length, 1);
+  f.advance(HOURS_6 - (now - START));
+  await f.run();
+  assert.equal(f.notes.length, 2);
+});
+
+test("repeated rejected writes preserve exponential backoff", async () => {
+  const f = fixture({ ["POST " + API + "/add?slot=4"]: response("", 403) });
+  await f.run({ mode: "write" });
+  f.expect("WRITE_FAILED", 1, 1);
+  f.advance(5 * MINUTE);
+  await f.run({ mode: "write" });
+  f.expect("WRITE_FAILED", 2, 2);
+  assert.equal(f.state().nextTry, START + 15 * MINUTE);
+});
+
+test("steady cron probes the exit but skips Po0 until recheck for both OK states", async () => {
+  for (const slot of [0, 4]) {
+    const f = fixture({ ["GET " + API]: response(snapshot([row(slot)])) });
+    await f.run({ trigger: "cron" });
+    const code = slot === 0 ? "OK_OTHER_SLOT" : "OK_MATCH";
+    f.advance(2 * MINUTE);
+    await f.run({ trigger: "cron" });
+    f.expect(code, 1, 0);
+    assert.equal(f.calls.length, 5);
+    assert.ok(f.logs.at(-1).endsWith("THROTTLED"));
+    f.advance(28 * MINUTE);
+    await f.run({ trigger: "cron" });
+    f.expect(code, 2, 0);
+  }
+});
+
+test("10-second debounce and in-flight trigger suppression", async () => {
+  const f = fixture();
+  await Promise.all([f.run(), f.run({}, false)]);
+  f.expect("WOULD_WRITE", 1, 0);
+  f.advance(9999);
+  await f.run({}, false);
+  f.advance(1);
+  await f.run();
+  f.expect("WOULD_WRITE", 2, 0);
+});
+
+test("Concord and rustls errors preserve safe Chinese hints without leaking input", async () => {
+  for (const [message, expected] of [
+    ["InvalidCertificate(Expired) " + API, "TLS 证书已过期"],
+    ["invalid peer certificate: NotValidYet " + API, "TLS 证书尚未生效"],
+    ["InvalidCertificate(ExpiredRevocationList) " + API, "TLS 证书验证失败"],
+    ["TLS handshake timed out " + API, "TLS 握手超时"],
+    ["all DNS requests failed: timed out " + API, "DNS 解析失败"],
+    ["connection refused " + API, "连接被拒绝"],
+    ["the request timed out " + API, "请求超时"]
+  ]) {
+    const f = fixture({ ["GET " + API]: { error: new Error(message) } });
+    await f.run({ mode: "write" });
+    f.expect("READ_FAILED", 1, 0);
+    assert.ok(f.logs[0].endsWith(expected));
+    assert.ok(f.notes[0].endsWith(expected));
+  }
+});
+
+test("server error bodies cannot leak tokens and HTTP status still has a Chinese hint", async () => {
+  const f = fixture({ ["GET " + API]: response("Rejected " + API, 403) });
+  await f.run({ mode: "write" });
+  f.expect("READ_FAILED", 1, 0);
+  assert.ok(f.notes[0].endsWith("HTTP 403，请检查 token 和白名单权限"));
+});
