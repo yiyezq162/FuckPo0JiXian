@@ -626,33 +626,192 @@ test("duplicates, injection, unresolved values, stray delimiters, bad escaping a
   }
 });
 
-test("IPv4-only IPIP endpoint still blocks IPv6 and preserves the original failure through idle cron ticks", async () => {
+test("IPIP IPv6 stays blocked, retries after 1/2/5 minutes and retains diagnostics between attempts", async () => {
   const [cron] = render(local, { slot: "2", every: "1", mode: "write", token: TOKEN });
   const ipv6 = "2001:db8::1";
   const f = fixture({ ["GET " + IPIP]: response(geo(ipv6, "中国 PRIVATE_MARKER")) });
-  await f.run(cron);
-  assert.deepEqual(f.calls, ["GET https://myip4.ipip.net/", "GET " + DNSPOD]);
-  const expected = { code: "BLOCKED_EXIT_UNVERIFIED", stage: "IPIP",
-    cause: "未取得 IPv4，请检查 IPv6 出口", time: new Date(START).toISOString() };
-  assert.deepEqual(f.state().lastFailure, expected);
-  assert.equal(f.state().last.cause, expected.cause);
-  for (let tick = 1; tick < 5; tick++) {
-    f.advance(MINUTE);
-    await f.run(cron, false);
-    f.expect(expected.code, 0, 0);
-    assert.equal(f.state().last.code, "BACKOFF");
-    assert.equal(f.state().last.time, new Date(START + tick * MINUTE).toISOString());
-    assert.equal(f.state().nextTry, START + 5 * MINUTE);
+  let now = START;
+  for (const minutes of [1, 2, 5, 5, 5, 5]) {
+    await f.run(cron);
+    assert.deepEqual(f.calls.slice(-2), ["GET https://myip4.ipip.net/", "GET " + DNSPOD]);
+    f.expect("BLOCKED_EXIT_UNVERIFIED", 0, 0);
+    const expected = { code: "BLOCKED_EXIT_UNVERIFIED", stage: "IPIP",
+      cause: "未取得 IPv4，请检查 IPv6 出口", time: new Date(now).toISOString() };
     assert.deepEqual(f.state().lastFailure, expected);
+    assert.equal(f.state().last.cause, expected.cause);
+    now += minutes * MINUTE;
+    assert.equal(f.state().nextTry, now);
+    f.advance(minutes * MINUTE - 1);
+    await f.run(cron, false);
+    assert.equal(f.state().last.code, "BACKOFF");
+    assert.equal(f.state().last.time, new Date(now - 1).toISOString());
+    assert.equal(f.state().nextTry, now);
+    assert.deepEqual(f.state().lastFailure, expected);
+    f.advance(1);
   }
   assert.ok(!JSON.stringify([f.notes, f.logs, [...f.storage]]).includes(ipv6));
   assert.equal(f.notes.length, 1);
-  f.advance(MINUTE);
   f.mocks.set("GET " + IPIP, response(geo()));
   f.mocks.set("GET " + API, response(snapshot([row(2)])));
   await f.run(cron);
   f.expect("OK_MATCH", 1, 0);
   assert.equal(f.state().lastFailure, undefined);
+  assert.equal(f.state().failures, 0);
+});
+
+test("plain probes require one complete IPv6 literal for a short retry, including fallback IPW", async () => {
+  for (const value of ["2001:DB8:0:1:2:3:4:5", "::ffff:192.0.2.1", "2001:db8::"]) {
+    for (const source of [DNSPOD, IPW]) {
+      const f = fixture({ ["GET " + DNSPOD]: response("", 503), ["GET " + source]: response(value) });
+      await f.run({ mode: "write" });
+      f.expect("BLOCKED_EXIT_UNVERIFIED", 0, 0);
+      assert.equal(f.state().lastFailure.stage, source === IPW ? "IPW" : "DNSPod");
+      assert.equal(f.state().nextTry, START + MINUTE);
+      assert.ok(!JSON.stringify([f.notes, f.logs, [...f.storage]]).includes(value));
+    }
+  }
+  for (const value of ["error: PRIVATE_MARKER", "2001:db8::1 extra", "2001:db8::1 2001:db8::2",
+    "bad:face", "1::2::3", ":::1", "12345::1", "1:2:3:4:5:6:7:8::", "1:2:3:4:5:6:7",
+    "::ffff:300.0.0.1", "192.0.2.1:443", "[2001:db8::1]", "fe80::1%eth0"]) {
+    for (const source of [IPIP, DNSPOD]) {
+      const f = fixture({ ["GET " + source]: response(source === IPIP ? geo(value) : value) });
+      await f.run({ mode: "write" });
+      f.expect("BLOCKED_EXIT_UNVERIFIED", 0, 0);
+      assert.equal(f.state().nextTry, START + 5 * MINUTE);
+      assert.ok(!f.state().lastFailure.cause.includes("IPv6"));
+    }
+  }
+});
+
+test("an unproven old deadline stands and normal failures retain the shared count", async () => {
+  const f = fixture({ ["GET " + IPIP]: response(geo("2001:db8::1")) });
+  f.storage.set(KEY, JSON.stringify({ failures: 1, nextTry: START + 5 * MINUTE, code: "BLOCKED_EXIT_UNVERIFIED" }));
+  f.advance(MINUTE);
+  await f.run({}, false);
+  assert.equal(f.state().nextTry, START + 5 * MINUTE);
+  f.advance(4 * MINUTE);
+  await f.run();
+  assert.equal(f.state().nextTry, START + 7 * MINUTE);
+  f.advance(2 * MINUTE);
+  f.mocks.set("GET " + IPIP, { error: new Error("TLS handshake timed out " + API) });
+  await f.run();
+  assert.equal(f.state().nextTry, START + 27 * MINUTE);
+});
+
+test("only classified probe transport errors retry quickly, including an unavailable fallback", async () => {
+  for (const source of [IPIP, IPW]) {
+    const f = fixture(source === IPW ? { ["GET " + DNSPOD]: response("", 503) } : {});
+    let now = START;
+    for (const [message, minutes] of [["connection reset", 1], ["the request timed out", 2],
+      ["all DNS requests failed", 5], ["network is unreachable", 5], ["connection_interrupted", 5]]) {
+      f.mocks.set("GET " + source, { error: new Error(message + " " + API) });
+      await f.run({ mode: "write" });
+      f.expect("BLOCKED_EXIT_UNVERIFIED", 0, 0);
+      const last = f.state().lastFailure;
+      assert.equal(last.stage, source === IPIP ? "IPIP" : "IPW");
+      now += minutes * MINUTE;
+      assert.equal(f.state().nextTry, now);
+      f.advance(minutes * MINUTE - 1);
+      await f.run({}, false);
+      assert.deepEqual(f.state().lastFailure, last);
+      f.advance(1);
+    }
+  }
+});
+
+test("non-mainland, mismatch, TLS, HTTP, Po0 and uncertain POST keep normal backoff", async () => {
+  for (const [route, reply, code] of [
+    ["GET " + IPIP, response(geo(IP, "美国")), "BLOCKED_NON_CN_EXIT"],
+    ["GET " + IPIP, response(geo("2001:db8::1", "中国 香港")), "BLOCKED_EXIT_UNVERIFIED"],
+    ["GET " + DNSPOD, response("223.5.6.18"), "BLOCKED_PROBE_MISMATCH"],
+    ["GET " + API, response(snapshot([], "2001:db8::1")), "BLOCKED_EXIT_MISMATCH"],
+    ["GET " + IPIP, { error: new Error("TLS handshake timed out") }, "BLOCKED_EXIT_UNVERIFIED"],
+    ["GET " + IPIP, { error: new Error("InvalidCertificate(Expired)") }, "BLOCKED_EXIT_UNVERIFIED"],
+    ["GET " + IPIP, { error: new Error("connection refused") }, "BLOCKED_EXIT_UNVERIFIED"],
+    ["GET " + IPIP, { error: new Error("PRIVATE_MARKER") }, "BLOCKED_EXIT_UNVERIFIED"],
+    ["GET " + IPIP, { status: 503, error: new Error("connection reset") }, "BLOCKED_EXIT_UNVERIFIED"],
+    ["GET " + IPIP, response("connection reset", 408), "BLOCKED_EXIT_UNVERIFIED"],
+    ["GET " + API, { error: new Error("all DNS requests failed") }, "READ_FAILED"],
+    ["POST " + API + "/add?slot=4", { error: new Error("connection reset") }, "VERIFY_FAIL"],
+    ["GET " + IPIP, response(geo("2001:db8::1"), 503), "BLOCKED_EXIT_UNVERIFIED"],
+    ["POST " + API + "/add?slot=4", response("2001:db8::1", 503), "VERIFY_FAIL"]
+  ]) {
+    const f = fixture({ [route]: reply });
+    await f.run({ mode: "write" });
+    assert.equal(f.state().code, code);
+    assert.equal(f.state().nextTry, START + 5 * MINUTE);
+    if (code === "VERIFY_FAIL") assert.equal(f.state().haltUntil, START + HOURS_6);
+    f.advance(MINUTE);
+    await f.run({ mode: "write" }, false);
+  }
+});
+
+test("concurrent 429 takes priority over fast probes and blocks every trigger", async () => {
+  for (const reply of [response(geo("2001:db8::1")), { error: new Error("connection reset") }]) {
+    const f = fixture({ ["GET " + IPIP]: reply, ["GET " + DNSPOD]: response("", 429, { "Retry-After": "600" }) });
+    await f.run({ mode: "write" });
+    f.expect("WAIT_429", 0, 0);
+    assert.equal(f.state().notBefore, START + 10 * MINUTE);
+    for (const trigger of triggers) {
+      f.advance(2 * MINUTE);
+      await f.run({ mode: "write", trigger }, false);
+      assert.equal(f.state().last.code, "WAIT_429");
+    }
+  }
+});
+
+const pending = {
+  code: "BLOCKED_EXIT_UNVERIFIED", failures: 5, nextTry: START + 60 * MINUTE, lastStart: START - 1000,
+  lastFailure: { code: "BLOCKED_EXIT_UNVERIFIED", stage: "IPIP", cause: "连接中断", time: new Date(START).toISOString() },
+  last: { code: "BACKOFF", stage: "schedule" }, haltUntil: START + HOURS_6
+};
+
+test("upgrade caps proven pending IPIP failures from the original time and retains the POST guard", async () => {
+  for (const [failures, old, delay, cause] of [[1, 5, 1, "请求超时"], [2, 10, 2, "DNS 解析失败"],
+    [3, 20, 5, "未取得 IPv4，请检查 IPv6 出口"], [5, 60, 5, "连接中断"]]) {
+    const f = fixture();
+    const lastFailure = { ...pending.lastFailure, cause, time: new Date(START + 1).toISOString() };
+    f.storage.set(KEY, JSON.stringify({ ...pending, failures, nextTry: START + old * MINUTE, lastFailure }));
+    f.advance(delay * MINUTE);
+    await f.run({}, false);
+    assert.equal(f.state().nextTry, START + 1 + delay * MINUTE);
+    assert.equal(f.state().failures, failures);
+    assert.deepEqual(f.state().lastFailure, lastFailure);
+    f.advance(1);
+    await f.run({ mode: "write" });
+    f.expect("HALTED", 1, 0);
+    assert.equal(f.state().haltUntil, pending.haltUntil);
+  }
+  const f = fixture({ ["GET " + IPIP]: { error: new Error("connection reset") } });
+  f.storage.set(KEY, JSON.stringify(pending));
+  f.advance(8 * MINUTE);
+  await f.run({ trigger: "engine-started", mode: "write" });
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.state().nextTry, START + 13 * MINUTE);
+  assert.equal(f.state().haltUntil, pending.haltUntil);
+});
+
+test("upgrade leaves busy, 429, unrelated, ambiguous and stale deadlines alone", async () => {
+  const later = START + 10 * MINUTE;
+  for (const changes of [
+    { busyUntil: later }, { notBefore: later }, { code: "VERIFY_FAIL" }, { code: "WAIT_429" },
+    { lastStart: START + MINUTE }, { failures: 2 }, { lastFailure: null },
+    ...[{ stage: "read" }, { stage: "IPW" }, { code: "READ_FAILED" }, { cause: "TLS 握手超时" },
+      { cause: "HTTP 503，服务端或网关异常" }, { cause: "连接中断?" }, { time: "bad" },
+      { time: new Date(START - MINUTE).toISOString() }, { time: new Date(later).toISOString() }]
+      .map(fields => ({ lastFailure: { ...pending.lastFailure, ...fields } }))
+  ]) {
+    const f = fixture();
+    const initial = { ...pending, ...changes };
+    f.storage.set(KEY, JSON.stringify(initial));
+    f.advance(6 * MINUTE);
+    await f.run({ mode: "write" }, false);
+    const state = f.state();
+    for (const key of ["code", "nextTry", "notBefore", "haltUntil", "failures", "lastFailure"]) {
+      assert.deepEqual(state[key], initial[key]);
+    }
+    if (initial.busyUntil) assert.deepEqual(state, initial);
+  }
 });
 
 test("old v2 backoff needs no failure record and the next failure replaces its predecessor", async () => {
@@ -664,12 +823,13 @@ test("old v2 backoff needs no failure record and the next failure replaces its p
   f.advance(MINUTE);
   await f.run();
   assert.equal(f.state().lastFailure.cause, "DNS 解析失败");
-  f.advance(10 * MINUTE);
+  assert.equal(f.state().nextTry, START + 3 * MINUTE);
+  f.advance(2 * MINUTE);
   f.mocks.set("GET " + IPIP, response(geo()));
   f.mocks.set("GET " + API, response("PRIVATE_MARKER", 403));
   await f.run();
   assert.deepEqual(f.state().lastFailure, { code: "READ_FAILED", stage: "read",
-    cause: "HTTP 403，请检查 token 和白名单权限", time: new Date(START + 11 * MINUTE).toISOString() });
+    cause: "HTTP 403，请检查 token 和白名单权限", time: new Date(START + 3 * MINUTE).toISOString() });
 });
 
 test("IPIP punctuation, BOM and spacing variants still require one public mainland exit", async () => {

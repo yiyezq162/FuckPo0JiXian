@@ -9,9 +9,26 @@
   const MINUTE = 60000;
   const SIX_HOURS = 360 * MINUTE;
   const QUIET = new Set(["OK_MATCH", "OK_OTHER_SLOT", "SKIP_UNSLOTTED"]);
+  const IPV6_ONLY = "未取得 IPv4，请检查 IPv6 出口";
+  const TRANSIENT_PROBE = new Set(["连接中断", "请求超时", "DNS 解析失败", "网络或主机不可达，请检查当前网络"]);
 
   function integer(value) {
     return (typeof value === "number" || typeof value === "string") && /^\d+$/.test(String(value)) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+  }
+
+  function isIPv6(value) {
+    if (!value.includes(":") || value.length > 45) return false;
+    if (value.includes(".")) {
+      // A dotted IPv4 suffix occupies the final two 16-bit groups.
+      const start = value.lastIndexOf(":") + 1;
+      const octets = value.slice(start).split(".");
+      if (octets.length !== 4 || !octets.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && +part <= 255)) return false;
+      value = value.slice(0, start) + "0:0";
+    }
+    const halves = value.split("::");
+    const groups = halves.flatMap(part => part ? part.split(":") : []);
+    return halves.length <= 2 && (halves.length === 2 ? groups.length < 8 : groups.length === 8) &&
+      groups.every(group => /^[a-f0-9]{1,4}$/i.test(group));
   }
 
   function endpointOrigin(value) {
@@ -19,10 +36,7 @@
     if (!match || (match[2] && (+match[2] < 1 || +match[2] > 65535))) return null;
     const host = match[1].toLowerCase();
     if (host.startsWith("[")) {
-      const halves = host.slice(1, -1).split("::");
-      const groups = halves.flatMap(part => part ? part.split(":") : []);
-      if (halves.length > 2 || (halves.length === 2 ? groups.length >= 8 : groups.length !== 8) ||
-          !groups.every(group => /^[a-f0-9]{1,4}$/.test(group))) return null;
+      if (!isIPv6(host.slice(1, -1))) return null;
     } else {
       const labels = host.split(".");
       if (host.length > 253 || !labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
@@ -165,7 +179,7 @@
     if (/^(?:connection refused\b|connection rejected by )/i.test(text)) {
       return '连接被拒绝';
     }
-    if (/^(?:connection (?:reset|aborted|closed before message completed)|broken pipe)\b/i.test(text)) {
+    if (/^(?:connection (?:reset|aborted|closed before message completed)|connection[ _]interrupted|broken pipe)\b/i.test(text)) {
       return '连接中断';
     }
     if (/^(?:the request timed out|connection timed out|operation timed out|timed out)\b/i.test(text)) {
@@ -191,9 +205,12 @@
       if (method === "post") options.body = "";
       $httpClient[method](options, (error, response, body) => {
         const status = integer(response && (response.status || response.statusCode));
+        const hasStatus = status >= 100 && status <= 599;
+        // A probe interrupted after HTTP headers is not a transport-only failure.
+        const interruptedProbe = error && hasStatus && [IPIP, DNSPOD, IPW].includes(url);
         resolve({
-          status: !error && Number.isInteger(status) && status >= 100 && status <= 599 ? status : 0,
-          detail: error ? requestErrorMessage(error) : "",
+          status: hasStatus && (!error || (interruptedProbe && status === 429)) ? status : 0,
+          detail: interruptedProbe ? "HTTP " + status + "，响应中断" : error ? requestErrorMessage(error) : "",
           headers: (response && response.headers) || {},
           body: typeof body === "string" ? body : ""
         });
@@ -215,6 +232,25 @@
 
   function save(state) {
     if (!$persistentStore.write(JSON.stringify(state), STORE_KEY)) throw new Error("store");
+  }
+
+  function failureDelay(count, fast) {
+    const minutes = fast ? [1, 2, 5][Math.min(count, 3) - 1] : Math.min(60, 5 * 2 ** (count - 1));
+    return minutes * MINUTE;
+  }
+
+  function capPendingProbe(state, now) {
+    const last = state.lastFailure;
+    if (!last || last.stage !== "IPIP" || last.code !== "BLOCKED_EXIT_UNVERIFIED" || state.code !== last.code ||
+        (last.cause !== IPV6_ONLY && !TRANSIENT_PROBE.has(last.cause)) ||
+        !Number.isInteger(state.failures) || state.failures < 1 || state.failures > 5 ||
+        !Number.isSafeInteger(state.nextTry) || typeof last.time !== "string") return;
+    const at = Date.parse(last.time);
+    // The old script stamped the diagnostic just after calculating its deadline.
+    const scheduledAt = state.nextTry - failureDelay(state.failures, false);
+    if (!Number.isFinite(at) || new Date(at).toISOString() !== last.time || at > now ||
+        scheduledAt < state.lastStart || at < scheduledAt || at - scheduledAt >= 1000) return;
+    state.nextTry = Math.min(state.nextTry, at + failureDelay(state.failures, true));
   }
 
   const causes = {
@@ -273,10 +309,6 @@
     if (notify) $notification.post(code === "WROTE" ? "✓ Po0 已加白" : "Po0 自动加白", "", state.last.message);
   }
 
-  function invalidAddress(value) {
-    return value.includes(":") ? "未取得 IPv4，请检查 IPv6 出口" : "非公网 IPv4 或响应格式异常";
-  }
-
   function networkNumber(c24) {
     return c24.split(".").slice(0, 3).reduce((n, octet) => n * 256 + Number(octet), 0);
   }
@@ -305,6 +337,7 @@
     if (now < state.busyUntil) return log(diagnostic("BUSY", "已有检查运行中", state.busyUntil));
     const skip = (code, detail, until) => report(state, code, detail, until, "skip");
     if (now < state.notBefore) return skip("WAIT_429", "限流中，未发请求", state.notBefore);
+    if (now < state.nextTry) capPendingProbe(state, now);
     if (now < state.nextTry) return skip("BACKOFF", "失败退避中，未发请求", state.nextTry);
     if (now < state.lastStart + 10000) return skip("DEBOUNCED", "触发间隔不足 10 秒", state.lastStart + 10000);
 
@@ -317,9 +350,9 @@
       state.nextTry = 0;
       finish(code, detail, until);
     };
-    const failure = (code, detail) => {
+    const failure = (code, detail, fastProbe = false) => {
       state.failures = Math.min((state.failures || 0) + 1, 5);
-      state.nextTry = Date.now() + Math.min(60, 5 * 2 ** (state.failures - 1)) * MINUTE;
+      state.nextTry = Date.now() + failureDelay(state.failures, fastProbe);
       report(state, code, detail, state.nextTry, "failure");
     };
     const rateLimit = (...replies) => {
@@ -368,14 +401,20 @@
       return rateLimit(...limited);
     }
     stage = "IPIP";
-    const unverified = detail => failure("BLOCKED_EXIT_UNVERIFIED", detail);
-    if (geo.status !== 200) return unverified(failureDetail(geo));
+    const unverified = (detail, fast = false) => failure("BLOCKED_EXIT_UNVERIFIED", detail, fast);
+    const probeError = reply => unverified(failureDetail(reply), reply.status === 0 && TRANSIENT_PROBE.has(reply.detail));
+    if (geo.status !== 200) return probeError(geo);
     // Accept punctuation/spacing variants, never a second address or an HTML page.
     const match = /^当前\s*IP\s*[：:]\s*([a-f\d.:]+)\s*[,，]?\s*来自于?\s*[：:]\s*([^<>\r\n]+)$/i.exec(geo.body.trim());
     if (!match || /当前\s*IP|来自|\d+\.\d+\.\d+\.\d+/i.test(match[2])) return unverified("无法识别唯一的 IPIP 出口及归属");
     const exit = publicC24(match[1]);
-    if (!exit) return unverified(invalidAddress(match[1]));
-    if (!/^中国/.test(match[2]) || /香港|澳门|澳門|台湾|台灣|臺灣|臺湾/.test(match[2])) return failure("BLOCKED_NON_CN_EXIT");
+    const mainland = /^中国/.test(match[2]) && !/香港|澳门|澳門|台湾|台灣|臺灣|臺湾/.test(match[2]);
+    const invalidAddress = value => {
+      if (!isIPv6(value)) return unverified("非公网 IPv4 或响应格式异常");
+      return mainland ? unverified(IPV6_ONLY, true) : unverified("未取得 IPv4，且 IPIP 未确认中国大陆归属");
+    };
+    if (!exit) return invalidAddress(match[1]);
+    if (!mainland) return failure("BLOCKED_NON_CN_EXIT");
 
     stage = "DNSPod";
     let plain = dns;
@@ -386,9 +425,9 @@
       plain = await request("get", IPW);
       if (plain.status === 429) return rateLimit(plain);
     }
-    if (plain.status !== 200) return unverified(failureDetail(plain));
+    if (plain.status !== 200) return probeError(plain);
     const second = publicC24(plain.body.trim());
-    if (!second) return unverified(invalidAddress(plain.body.trim()));
+    if (!second) return invalidAddress(plain.body.trim());
     if (exit !== second) return failure("BLOCKED_PROBE_MISMATCH");
 
     const before = await readSnapshot();
