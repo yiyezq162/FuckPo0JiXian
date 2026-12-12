@@ -662,7 +662,7 @@ test("IPIP IPv6 stays blocked, retries after 1/2/5 minutes and retains diagnosti
 test("plain probes require one complete IPv6 literal for a short retry, including fallback IPW", async () => {
   for (const value of ["2001:DB8:0:1:2:3:4:5", "::ffff:192.0.2.1", "2001:db8::"]) {
     for (const source of [DNSPOD, IPW]) {
-      const f = fixture({ ["GET " + DNSPOD]: response("", 503), ["GET " + source]: response(value) });
+      const f = fixture({ ["GET " + DNSPOD]: { error: new Error("connection reset") }, ["GET " + source]: response(value) });
       await f.run({ mode: "write" });
       f.expect("BLOCKED_EXIT_UNVERIFIED", 0, 0);
       assert.equal(f.state().lastFailure.stage, source === IPW ? "IPW" : "DNSPod");
@@ -700,7 +700,7 @@ test("an unproven old deadline stands and normal failures retain the shared coun
 
 test("only classified probe transport errors retry quickly, including an unavailable fallback", async () => {
   for (const source of [IPIP, IPW]) {
-    const f = fixture(source === IPW ? { ["GET " + DNSPOD]: response("", 503) } : {});
+    const f = fixture(source === IPW ? { ["GET " + DNSPOD]: { error: new Error("connection reset") } } : {});
     let now = START;
     for (const [message, minutes] of [["connection reset", 1], ["the request timed out", 2],
       ["all DNS requests failed", 5], ["network is unreachable", 5], ["connection_interrupted", 5]]) {
@@ -717,6 +717,47 @@ test("only classified probe transport errors retry quickly, including an unavail
       f.advance(1);
     }
   }
+});
+
+test("a noneligible DNSPod failure vetoes a fast IPIP or IPW retry even on later ticks", async () => {
+  for (const dns of [response("", 503), { error: new Error("TLS handshake timed out") },
+    { error: new Error("connection refused") }, { error: new Error("PRIVATE_MARKER") },
+    response("", 403), response("PRIVATE_MARKER"), response("10.0.0.1"), response("bad:face")]) {
+    for (const source of [IPIP, IPW]) {
+      if (source === IPW && !dns.error && dns.status < 500) continue;
+      for (const reply of [{ error: new Error(source === IPIP ? "connection reset" : "the request timed out") },
+        response(source === IPIP ? geo("2001:db8::1") : "2001:db8::1")]) {
+        const f = fixture({ ["GET " + DNSPOD]: dns, ["GET " + source]: reply });
+        await f.run({ mode: "write" });
+        f.expect("BLOCKED_EXIT_UNVERIFIED", 0, 0);
+        assert.equal(f.calls.length, source === IPIP ? 2 : 3);
+        const last = f.state().lastFailure;
+        assert.equal(last.stage, source === IPIP ? "IPIP+DNSPod" : "IPW");
+        assert.equal(f.state().nextTry, START + 5 * MINUTE);
+        for (const elapsed of [MINUTE, 4 * MINUTE - 1]) {
+          f.advance(elapsed);
+          await f.run({ trigger: "cron", mode: "write" }, false);
+          assert.equal(f.state().last.code, "BACKOFF");
+          assert.equal(f.state().nextTry, START + 5 * MINUTE);
+          assert.deepEqual(f.state().lastFailure, last);
+        }
+      }
+    }
+  }
+});
+
+test("two eligible transport failures retry quickly, fallback 429 still takes precedence", async () => {
+  const f = fixture({ ["GET " + IPIP]: { error: new Error("connection reset") },
+    ["GET " + DNSPOD]: { error: new Error("the request timed out") } });
+  await f.run();
+  assert.equal(f.state().nextTry, START + MINUTE);
+  const limited = fixture({ ["GET " + DNSPOD]: response("", 503),
+    ["GET " + IPW]: response("", 429, { "Retry-After": "900" }) });
+  await limited.run({ mode: "write" });
+  limited.expect("WAIT_429", 0, 0);
+  assert.equal(limited.state().notBefore, START + 15 * MINUTE);
+  limited.advance(6 * MINUTE);
+  await limited.run({ mode: "write" }, false);
 });
 
 test("non-mainland, mismatch, TLS, HTTP, Po0 and uncertain POST keep normal backoff", async () => {
@@ -766,11 +807,10 @@ const pending = {
   last: { code: "BACKOFF", stage: "schedule" }, haltUntil: START + HOURS_6
 };
 
-test("upgrade caps proven pending IPIP failures from the original time and retains the POST guard", async () => {
-  for (const [failures, old, delay, cause] of [[1, 5, 1, "请求超时"], [2, 10, 2, "DNS 解析失败"],
-    [3, 20, 5, "未取得 IPv4，请检查 IPv6 出口"], [5, 60, 5, "连接中断"]]) {
+test("upgrade caps only legacy IPIP connection interruptions, including a delayed tick with a POST guard", async () => {
+  for (const [failures, old, delay] of [[1, 5, 1], [2, 10, 2], [3, 20, 5], [5, 60, 5]]) {
     const f = fixture();
-    const lastFailure = { ...pending.lastFailure, cause, time: new Date(START + 1).toISOString() };
+    const lastFailure = { ...pending.lastFailure, time: new Date(START + 1).toISOString() };
     f.storage.set(KEY, JSON.stringify({ ...pending, failures, nextTry: START + old * MINUTE, lastFailure }));
     f.advance(delay * MINUTE);
     await f.run({}, false);
@@ -795,8 +835,10 @@ test("upgrade leaves busy, 429, unrelated, ambiguous and stale deadlines alone",
   const later = START + 10 * MINUTE;
   for (const changes of [
     { busyUntil: later }, { notBefore: later }, { code: "VERIFY_FAIL" }, { code: "WAIT_429" },
-    { lastStart: START + MINUTE }, { failures: 2 }, { lastFailure: null },
+    { lastStart: START + MINUTE }, { lastStart: undefined }, { failures: 2 }, { lastFailure: null },
     ...[{ stage: "read" }, { stage: "IPW" }, { code: "READ_FAILED" }, { cause: "TLS 握手超时" },
+      { stage: "IPIP+DNSPod" }, { cause: "未取得 IPv4，请检查 IPv6 出口" }, { cause: "请求超时" },
+      { cause: "DNS 解析失败" }, { cause: "网络或主机不可达，请检查当前网络" },
       { cause: "HTTP 503，服务端或网关异常" }, { cause: "连接中断?" }, { time: "bad" },
       { time: new Date(START - MINUTE).toISOString() }, { time: new Date(later).toISOString() }]
       .map(fields => ({ lastFailure: { ...pending.lastFailure, ...fields } }))

@@ -241,8 +241,9 @@
 
   function capPendingProbe(state, now) {
     const last = state.lastFailure;
+    // Legacy IPv6 hints only checked for a colon. Trust only the known IPIP interruption.
     if (!last || last.stage !== "IPIP" || last.code !== "BLOCKED_EXIT_UNVERIFIED" || state.code !== last.code ||
-        (last.cause !== IPV6_ONLY && !TRANSIENT_PROBE.has(last.cause)) ||
+        last.cause !== "连接中断" || !Number.isSafeInteger(state.lastStart) ||
         !Number.isInteger(state.failures) || state.failures < 1 || state.failures > 5 ||
         !Number.isSafeInteger(state.nextTry) || typeof last.time !== "string") return;
     const at = Date.parse(last.time);
@@ -401,8 +402,22 @@
       return rateLimit(...limited);
     }
     stage = "IPIP";
-    const unverified = (detail, fast = false) => failure("BLOCKED_EXIT_UNVERIFIED", detail, fast);
-    const probeError = reply => unverified(failureDetail(reply), reply.status === 0 && TRANSIENT_PROBE.has(reply.detail));
+    const transient = reply => reply.status === 0 && TRANSIENT_PROBE.has(reply.detail);
+    const dnsAllowsFast = () => {
+      if (dns.status !== 200) return transient(dns);
+      const value = dns.body.trim();
+      return publicC24(value) !== null || isIPv6(value);
+    };
+    const unverified = (detail, fast = false) => {
+      // DNSPod participates even when IPIP fails first or IPW replaces it.
+      if (fast && stage !== "DNSPod" && !dnsAllowsFast()) {
+        fast = false;
+        // Distinguish a mixed failure from the legacy IPIP-only cooldown.
+        if (stage === "IPIP") stage = "IPIP+DNSPod";
+      }
+      return failure("BLOCKED_EXIT_UNVERIFIED", detail, fast);
+    };
+    const probeError = reply => unverified(failureDetail(reply), transient(reply));
     if (geo.status !== 200) return probeError(geo);
     // Accept punctuation/spacing variants, never a second address or an HTML page.
     const match = /^当前\s*IP\s*[：:]\s*([a-f\d.:]+)\s*[,，]?\s*来自于?\s*[：:]\s*([^<>\r\n]+)$/i.exec(geo.body.trim());
