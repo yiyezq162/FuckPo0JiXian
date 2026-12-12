@@ -5,7 +5,7 @@
 
 ## 用 FlClash 自动加白
 
-针对 FlClash 0.9.6-pre.3+1，请在规则模式下开启「HTTPS 解密」。可通过 URL 导入 [公开远程模块](flclash-module/po0-whitelist.remote.sgmodule) 的原始文件链接，脚本固定在提交 `211e73599c3c`。也可从文件导入 [本地模块](flclash-module/po0-whitelist.sgmodule)，再添加同版 [脚本附件](flclash-module/po0-whitelist.js)。
+针对 FlClash 0.9.6-pre.3+1，请在规则模式下开启「HTTPS 解密」。可通过 URL 导入 [公开远程模块](flclash-module/po0-whitelist.remote.sgmodule) 的原始文件链接，脚本固定在提交 `7388a45b4d0d`。也可从文件导入 [本地模块](flclash-module/po0-whitelist.sgmodule)，再添加同版 [脚本附件](flclash-module/po0-whitelist.js)。
 
 只启用一个模块。新配置默认只读，升级可能沿用已保存的写入模式。启用前核对 `token` 和 `slot`，先用 `mode=observe` 运行 `po0-check`。确认后再改为 `write` 并关闭 `dry`。
 
