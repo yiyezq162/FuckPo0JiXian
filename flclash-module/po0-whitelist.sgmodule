@@ -1,19 +1,22 @@
 #!name=Po0 自动加白
-#!desc=双源核对中国大陆 IPv4 出口，先读后写。默认观察模式，明确指定固定槽位或 FIFO。
-#!arguments=token:,slot:,mode:observe,forbid_slots:,endpoint:https://124.221.69.228,every:2,recheck:30
-#!arguments-desc=token：Po0 token 或完整 API 链接；slot：槽位号或 fifo；mode：observe 观察或 write 写入；forbid_slots：保护槽位，默认空，用 | 或逗号分隔；endpoint：HTTPS 服务地址；every：触发间隔；recheck：复查间隔，单位分钟
+#!desc=把本机当前的 /24 出口钉进 Po0 白名单的一个固定槽位。先只读查询，已在名单里就不动；不在才写入，写完回读核验。切网与代理启动时立即检查，另有定时兜底。
+#!arguments=token:,slot:0,endpoint:https://124.221.69.228,dry:false
+#!arguments-desc=token：pgnfw_ 开头的 token，也可直接粘贴完整 API 链接；slot：要钉死的槽位号（0 起，留空 = po0fw 默认的 FIFO 模式）；endpoint：Po0 服务器地址；dry：只读模式，只报告「本应写入什么」，第一次验证时打开。
 
 [Argument]
-mode = select,observe,write,tag=运行模式
-every = select,2,1,5,10,30,tag=检查间隔
-recheck = select,30,10,15,60,120,tag=复查间隔
+every = select,1,2,5,10,30,tag=检查间隔,desc=每隔几分钟查一次，1 是最小值
 
 [Rule]
+# 命门：脚本自己的请求必须走物理出口。否则 Po0 看到的是节点 IP，白名单写的是节点。
+# 换成别的服务器时，这一行的 IP 要一起改；服务器是域名时改成 DOMAIN-SUFFIX,example.com,DIRECT。
 IP-CIDR,124.221.69.228/32,DIRECT,no-resolve
-DOMAIN,myip.ipip.net,DIRECT
-DOMAIN,ipv4.ddnspod.com,DIRECT
 
 [Script]
-po0-check = type=cron, cronexp="*/{{{every}}} * * * *", script-path=po0-whitelist.js, timeout=30, argument="trigger=cron&mode={{{mode}}}&slot={{{slot}}}&endpoint={{{endpoint}}}&forbid_slots={{{forbid_slots}}}&recheck={{{recheck}}}&token={{{token}}}"
-po0-on-network = type=event, event-name=network-changed, script-path=po0-whitelist.js, timeout=30, argument="trigger=network-changed&mode={{{mode}}}&slot={{{slot}}}&endpoint={{{endpoint}}}&forbid_slots={{{forbid_slots}}}&recheck={{{recheck}}}&token={{{token}}}"
-po0-on-start = type=event, event-name=engine-started, script-path=po0-whitelist.js, timeout=30, argument="trigger=engine-started&mode={{{mode}}}&slot={{{slot}}}&endpoint={{{endpoint}}}&forbid_slots={{{forbid_slots}}}&recheck={{{recheck}}}&token={{{token}}}"
+# 定时兜底（连着 Wi-Fi 但公网 IP 静默变了，只能靠它），间隔由 every 参数决定，默认 1 分钟；
+# 切网与代理启动会立即查一次，不受它影响。
+# script-path 写的是相对文件名，靠「附加文件」把 po0-whitelist.js 挂上来（离线可用）。
+# 想做成单文件一键装，把它托管到 HTTPS，再把三行的 po0-whitelist.js 换成那个 URL，例如
+#   https://cdn.jsdelivr.net/gh/yiyezq162/FuckPo0JiXian@main/flclash-module/po0-whitelist.js
+po0-check = type=cron, cronexp="*/{every} * * * *", script-path=po0-whitelist.js, timeout=60, argument={{{token}}}|{{{slot}}}|{{{endpoint}}}|{{{dry}}}
+po0-on-network = type=event, event-name=network-changed, script-path=po0-whitelist.js, timeout=60, argument={{{token}}}|{{{slot}}}|{{{endpoint}}}|{{{dry}}}
+po0-on-start = type=event, event-name=engine-started, script-path=po0-whitelist.js, timeout=60, argument={{{token}}}|{{{slot}}}|{{{endpoint}}}|{{{dry}}}
