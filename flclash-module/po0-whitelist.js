@@ -2,7 +2,7 @@
   "use strict";
 
   const DEFAULT_ENDPOINT = "https://124.221.69.228";
-  const IPIP = "https://myip.ipip.net";
+  const IPIP = "https://myip4.ipip.net/";
   const DNSPOD = "http://ipv4.ddnspod.com";
   const IPW = "https://4.ipw.cn";
   const STORE_KEY = "po0.whitelist.state.v2";
@@ -251,14 +251,23 @@
     console.log("[po0-whitelist] " + record.message);
   }
 
-  function report(state, code, detail, until, skip = false) {
+  function report(state, code, detail, until, kind = "result") {
+    const skip = kind === "skip";
     const now = Date.now();
     const notes = state.notes || (state.notes = {});
     const notify = !skip && !QUIET.has(code) && (!notes[code] || now - notes[code] >= SIX_HOURS);
     if (notify) notes[code] = now;
-    if (!skip) state.code = code;
     state.busyUntil = 0;
     state.last = diagnostic(code, detail, until);
+    if (!skip) {
+      state.code = code;
+      if (kind === "failure") {
+        const { stage, cause, time } = state.last;
+        state.lastFailure = { code, stage, cause, time };
+      } else {
+        delete state.lastFailure;
+      }
+    }
     save(state);
     log(state.last);
     if (notify) $notification.post(code === "WROTE" ? "✓ Po0 已加白" : "Po0 自动加白", "", state.last.message);
@@ -294,7 +303,7 @@
     stage = "schedule";
     // A concurrent trigger must not release or overwrite the owner's POST guard.
     if (now < state.busyUntil) return log(diagnostic("BUSY", "已有检查运行中", state.busyUntil));
-    const skip = (code, detail, until) => report(state, code, detail, until, true);
+    const skip = (code, detail, until) => report(state, code, detail, until, "skip");
     if (now < state.notBefore) return skip("WAIT_429", "限流中，未发请求", state.notBefore);
     if (now < state.nextTry) return skip("BACKOFF", "失败退避中，未发请求", state.nextTry);
     if (now < state.lastStart + 10000) return skip("DEBOUNCED", "触发间隔不足 10 秒", state.lastStart + 10000);
@@ -311,7 +320,7 @@
     const failure = (code, detail) => {
       state.failures = Math.min((state.failures || 0) + 1, 5);
       state.nextTry = Date.now() + Math.min(60, 5 * 2 ** (state.failures - 1)) * MINUTE;
-      finish(code, detail, state.nextTry);
+      report(state, code, detail, state.nextTry, "failure");
     };
     const rateLimit = (...replies) => {
       const at = Date.now();

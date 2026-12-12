@@ -10,7 +10,7 @@ recheck = select,30,10,15,60,120,tag=出口复查间隔（分钟）,desc=每次�
 
 [Rule]
 IP-CIDR,124.221.69.228/32,DIRECT,no-resolve
-DOMAIN,myip.ipip.net,DIRECT
+DOMAIN,myip4.ipip.net,DIRECT
 DOMAIN,ipv4.ddnspod.com,DIRECT
 DOMAIN,4.ipw.cn,DIRECT
 

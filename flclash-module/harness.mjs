@@ -16,7 +16,7 @@ const DEFAULT_ENDPOINT = "https://124.221.69.228";
 const CUSTOM_ENDPOINT = "https://firewall.example.invalid:9443";
 const api = origin => origin + "/api/firewall/" + TOKEN;
 const API = api(DEFAULT_ENDPOINT);
-const IPIP = "https://myip.ipip.net";
+const IPIP = "https://myip4.ipip.net/";
 const DNSPOD = "http://ipv4.ddnspod.com";
 const IPW = "https://4.ipw.cn";
 const IP = "223.5.5.18";
@@ -144,11 +144,16 @@ test("published and rollback modules have three real pins, no release placeholde
     assert.equal(pins.length, 3);
     assert.equal(new Set(pins).size, 1);
     assert.equal(text.split("script-path=").length, 4);
-    if (text === rollback || pins[0] === "5032509") {
+    if (text === rollback) {
       assert.equal(pins[0], "5032509");
       assert.equal(text.split("argument={{{token}}}|{{{slot}}}|{{{endpoint}}}|{{{dry}}}").length, 4);
     } else {
-      assert.equal(text, renderRemote(local, pins[0]));
+      // The script commit keeps the previous public pin and its original DIRECT rule.
+      const pin = pins[0];
+      assert.ok(moduleText("./README.md").includes("`" + pin + "`"));
+      const template = pin === "211e73599c3cc8ffeda9ac71019182653d571a35"
+        ? local.replace("DOMAIN,myip4.ipip.net,DIRECT", "DOMAIN,myip.ipip.net,DIRECT") : local;
+      assert.equal(text, renderRemote(template, pin));
     }
   }
 });
@@ -167,7 +172,7 @@ test("local and generated remote have identical secure defaults, DIRECT rules an
   for (const [key, value] of [["mode", "observe"], ["every", "2"], ["recheck", "30"]]) {
     assert.ok(local.includes(key + " = select," + value + ","));
   }
-  assert.match(local, /^\[Rule\]\nIP-CIDR,124\.221\.69\.228\/32,DIRECT,no-resolve\nDOMAIN,myip\.ipip\.net,DIRECT\nDOMAIN,ipv4\.ddnspod\.com,DIRECT\nDOMAIN,4\.ipw\.cn,DIRECT$/m);
+  assert.match(local, /^\[Rule\]\nIP-CIDR,124\.221\.69\.228\/32,DIRECT,no-resolve\nDOMAIN,myip4\.ipip\.net,DIRECT\nDOMAIN,ipv4\.ddnspod\.com,DIRECT\nDOMAIN,4\.ipw\.cn,DIRECT$/m);
   assert.doesNotMatch(local, /^\[MITM\]|pgnfw_[\w-]+/m);
   assert.match(local, /cronexp="\*\/\{every\} \* \* \* \*"/);
   for (const line of local.split("\n").filter(line => line.startsWith("po0-"))) {
@@ -180,10 +185,7 @@ test("local and generated remote have identical secure defaults, DIRECT rules an
 test("5700X saved slot 2, every 1, mode write, no saved dry, all named templates and triggers", async () => {
   const saved = { slot: "2", every: "1", mode: "write", token: TOKEN };
   const route = "POST " + API + "/add?slot=2";
-  const templates = [local, remote];
-  // The first release commit still carries the previous positional public module.
-  if (published.includes('argument="trigger=')) templates.push(published);
-  for (const text of templates) {
+  for (const text of [local, remote, published]) {
     for (const [index, arg] of render(text, saved).entries()) {
       const f = fixture({ [route]: response(snapshot([row(2)])) });
       await f.run(arg);
@@ -622,6 +624,52 @@ test("duplicates, injection, unresolved values, stray delimiters, bad escaping a
     assert.ok(f.state().code.startsWith("BLOCKED_"));
     assert.equal(f.state().last.stage, "config");
   }
+});
+
+test("IPv4-only IPIP endpoint still blocks IPv6 and preserves the original failure through idle cron ticks", async () => {
+  const [cron] = render(local, { slot: "2", every: "1", mode: "write", token: TOKEN });
+  const ipv6 = "2001:db8::1";
+  const f = fixture({ ["GET " + IPIP]: response(geo(ipv6, "中国 PRIVATE_MARKER")) });
+  await f.run(cron);
+  assert.deepEqual(f.calls, ["GET https://myip4.ipip.net/", "GET " + DNSPOD]);
+  const expected = { code: "BLOCKED_EXIT_UNVERIFIED", stage: "IPIP",
+    cause: "未取得 IPv4，请检查 IPv6 出口", time: new Date(START).toISOString() };
+  assert.deepEqual(f.state().lastFailure, expected);
+  assert.equal(f.state().last.cause, expected.cause);
+  for (let tick = 1; tick < 5; tick++) {
+    f.advance(MINUTE);
+    await f.run(cron, false);
+    f.expect(expected.code, 0, 0);
+    assert.equal(f.state().last.code, "BACKOFF");
+    assert.equal(f.state().last.time, new Date(START + tick * MINUTE).toISOString());
+    assert.equal(f.state().nextTry, START + 5 * MINUTE);
+    assert.deepEqual(f.state().lastFailure, expected);
+  }
+  assert.ok(!JSON.stringify([f.notes, f.logs, [...f.storage]]).includes(ipv6));
+  assert.equal(f.notes.length, 1);
+  f.advance(MINUTE);
+  f.mocks.set("GET " + IPIP, response(geo()));
+  f.mocks.set("GET " + API, response(snapshot([row(2)])));
+  await f.run(cron);
+  f.expect("OK_MATCH", 1, 0);
+  assert.equal(f.state().lastFailure, undefined);
+});
+
+test("old v2 backoff needs no failure record and the next failure replaces its predecessor", async () => {
+  const f = fixture({ ["GET " + IPIP]: { error: new Error("all DNS requests failed " + API) } });
+  f.storage.set(KEY, JSON.stringify({ code: "READ_FAILED", nextTry: START + MINUTE, failures: 1 }));
+  await f.run({}, false);
+  assert.equal(f.state().last.code, "BACKOFF");
+  assert.equal(f.state().lastFailure, undefined);
+  f.advance(MINUTE);
+  await f.run();
+  assert.equal(f.state().lastFailure.cause, "DNS 解析失败");
+  f.advance(10 * MINUTE);
+  f.mocks.set("GET " + IPIP, response(geo()));
+  f.mocks.set("GET " + API, response("PRIVATE_MARKER", 403));
+  await f.run();
+  assert.deepEqual(f.state().lastFailure, { code: "READ_FAILED", stage: "read",
+    cause: "HTTP 403，请检查 token 和白名单权限", time: new Date(START + 11 * MINUTE).toISOString() });
 });
 
 test("IPIP punctuation, BOM and spacing variants still require one public mainland exit", async () => {
