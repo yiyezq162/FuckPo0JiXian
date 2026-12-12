@@ -1,73 +1,86 @@
 # Po0 自动加白 · FlClash 模块
 
-把当前公网 IPv4 网段加到 Po0 白名单。模块默认只读，切网、核心启动和定时任务都会检查。
+本地配对目标为 FlClash **0.9.6-pre.3+1**。切网、核心启动和定时任务均会检查公网 IPv4 出口。新配置默认观察，已有配置里的 `mode=write` 会继续生效。
 
-## 版本与开关
+## 本地导入与升级
 
-适用于 [concord-net/FlClash](https://github.com/concord-net/FlClash/releases) v0.9.6+（已合并 Concord 核心，包括对应的 v0.9.6 预览版）。
+1. 先停用其他加白模块，同一固定槽位只留一个写入者。在 FlClash 中启动核心并选规则模式，在「工具 → 进阶配置」开启「HTTPS 解密」。如提示生成证书，可用应用内生成流程，本模块无需安装系统 CA。
+2. 如使用本地 ZIP，先解压。在「模块 → +」从文件导入本目录的 `po0-whitelist.sgmodule`，在模块「附件」里添加**同一版本**的 `po0-whitelist.js`。更新时两者一起替换。刷新旧远程模块或只替换其中一个文件都可能继续运行旧代码。
+3. **启用前**核对 `token`、`slot`、检查间隔和模式。先选 `observe`，再启用并确认脚本授权。对「规则 → 脚本」中的 `po0-check` 点「立即运行」，检查日志中的目标槽位和状态。
+4. `WOULD_WRITE` 为只读预览，`OK_MATCH` 或 `OK_OTHER_SLOT` 表示已覆盖。需要自动写入时再选 `write` 并关闭 `dry`。若原配置保存了槽位 2、间隔 1 和写入模式，升级时仍使用这些值。未保存的 `dry` 默认关闭。
 
-先在「工具 → 进阶配置 → HTTPS 解密」打开全局开关，让核心运行模块脚本。提示生成证书时，用应用内的生成流程即可。本模块无需安装 CA，模块里也没有任何 TLS 解密配置。
+### 公开版本与本地版本
 
-## 导入模块
+[公开远程模块](po0-whitelist.remote.sgmodule) 当前仍固定到 `5032509`，可通过 URL 导入旧版。它使用四段位置参数，默认槽位 0、每分钟检查、`dry=false`。独立的 [回滚模块](po0-whitelist.rollback-5032509.sgmodule) 也固定到该脚本，默认槽位 2。旧脚本没有新版的双源保护，留空槽位会使用 FIFO。使用旧版前先开启 `dry` 并指定数字槽位。只启用一个模块。下文的保护措施适用于新版配对。
 
-在「工具 → 进阶配置 → 模块」点右上角 **+**，选一种方式。
-
-- **URL 导入**：粘贴下方链接。模块与脚本从 jsDelivr 的 `main` 获取，合并后的更新受 CDN 缓存影响。
-- **本地导入**：通过文件导入 `po0-whitelist.sgmodule`，再打开该模块，在「附件」中添加同版本的 `po0-whitelist.js`。
-
-```text
-https://cdn.jsdelivr.net/gh/yiyezq162/FuckPo0JiXian@main/flclash-module/po0-whitelist.remote.sgmodule
-```
-
-## 配置与启用
-
-1. 填入 `token` 和明确的 `slot`，保留 `mode=observe`，使用规则模式。每个固定槽位应只分配给一个写入者。
-2. 启用模块并确认脚本授权。在「规则 → 脚本」里对 `po0-check` 点「立即运行」，或等下一次定时触发。
-3. `WOULD_WRITE` 会显示预计写入的固定槽位或 FIFO。确认配置正确后再切到 `mode=write`。如果显示 `OK_MATCH` 或 `OK_OTHER_SLOT`，当前出口已经在白名单里。
+## 参数约定
 
 | 参数 | 配置 |
 | --- | --- |
-| `token` | 填 Po0 token，也可粘贴完整 API 链接。链接里的主机和端口覆盖 `endpoint`，槽位仍取 `slot`。 |
-| `slot` | 必填。固定槽位是从 0 开始的整数，上限为 API 返回的 `limit - 1`。显式输入 `fifo` 才由平台分配位置，满表时平台可能淘汰旧记录。 |
-| `mode` | 默认 `observe`，只读查询。设为 `write` 才会写入。旧脚本参数中的 `dry=true` 或 `dry=1` 始终强制观察。 |
-| `forbid_slots` | 默认空。可填用竖线或逗号分隔的槽位，例如 `1, 4`。填写后只允许写未受保护的固定槽位，因为 FIFO 无法预先控制平台选哪一格。 |
-| `endpoint` | 默认 `https://124.221.69.228`。支持自定义 HTTPS 主机和端口。 |
-| `every` | 定时触发间隔，默认 2 分钟。切网和核心启动可额外触发，受防抖和退避限制。 |
-| `recheck` | 同一出口已在白名单中时，定时任务重新查询 Po0 的间隔，默认 30 分钟。定时任务仍检查公网出口，以便发现无切网事件的换 IP。 |
+| `token` | Po0 token 或完整 HTTPS API 链接。允许末尾有 `/add` 和与目标一致的 `?slot=N`。其他查询字段、冲突槽位或自定义主机冲突会被拒绝。使用链接时，链接主机可覆盖默认服务地址。 |
+| `slot` | 必填，从 0 到服务端 `limit - 1`。只有命名格式同时指定 `slot=fifo` 和 `mode=write`、且未开启 `dry` 时才允许平台分配，满表可能淘汰旧记录。 |
+| `mode` / `dry` | 默认 `observe`。命名参数仅 `write` 可写，`dry=true` 或 `1` 始终强制观察。 |
+| `forbid_slots` | 默认空。用竖线或逗号分隔保护槽位，例如 `1, 4`。非空时禁止 FIFO 写入。 |
+| `endpoint` | 默认为模板中的 HTTPS 服务地址，可指定主机和端口。更改服务或粘贴不同主机的链接时必须同步调整 DIRECT 规则。 |
+| `every` | 定时检查间隔，默认 2 分钟，可选 1、2、5、10、30。 |
+| `recheck` | 控制定时任务重复执行双源探测的间隔，默认 30 分钟，可选 10、15、30、60、120。不会推迟对当前账号的名单查询。 |
 
-**自定义 Po0 服务地址时，须同步修改模块中的 Po0 DIRECT 规则。** 域名用 `DOMAIN,<主机名>,DIRECT`，IPv4 用 `IP-CIDR,<地址>/32,DIRECT,no-resolve`，IPv6 用 `IP-CIDR6,<地址>/128,DIRECT,no-resolve`。两条出口探测规则继续保留。使用规则模式，并确认这三条规则优先匹配。
+主模板用 `#!arguments` 声明普通字段，引用写作 `{{{slot}}}`。三个选择项只在 `[Argument]` 声明，引用写作 `{mode}`、`{every}`、`{recheck}`。三个触发器传递相同的命名字段，仅 `trigger` 不同。旧命名参数缺少 `mode` 时只读。新版脚本兼容完整旧四段 `token|slot|endpoint|dry`，仅接受数字槽位，拒绝空值和 `fifo`。其中 `false` 或 `0` 代表允许写入，`true` 或 `1` 表示观察。缺段、留空槽位、无效值、重复字段和未展开的占位符均不写入。
 
-## 四层保护
+## 定时复查
 
-1. **路由**。模块为 Po0 和两个探测地址配置 DIRECT；请求同时传 `policy: "DIRECT"`，超时 10 秒，禁用重定向。已核对的 [Concord 预览版请求实现](https://github.com/concord-net/concord/blob/21c79090adb8307d046801f4ddbf3a6e395593ed/crates/mitm/src/quickjs/prelude.js)没有读取 `policy`，因此模块规则与规则模式是实际直连的必要配置。
-2. **出口核对**。IPIP（HTTPS）和 DNSPod（HTTP）必须各返回公网 IPv4，且两个结果属于同一 `/24`。IPIP 地理归属必须是中国大陆，并且 Po0 也要看到同一 `/24`。这会挡住全局模式下被海外代理接管的出口。
-3. **先读后写**。已经覆盖的网段原样保留，包括旧版无槽记录。固定槽位超出范围、受保护或满表中没有位置时，脚本会拦住写入。
-4. **写后核验和限流**。固定槽位必须回读到正确的 `/24`，FIFO 必须回读到覆盖记录，两种模式都核对原始 `currentIp`。结果不符或写入结果不明时停写 6 小时。收到 429 后在 `Retry-After` 窗口内零请求，窗口为 60 秒至 6 小时，缺省 10 分钟。其他失败指数退避，从 5 分钟到最多 60 分钟。脚本还做 10 秒触发防抖和 6 小时同状态通知去重。
+- 每次通过配置检查且不在防抖、忙碌或退避期的定时任务都会使用当前凭证和服务地址重新查询 Po0，出口探测失败时提前终止。模块不保存凭证、服务地址或凭证指纹，也不复用上次名单结论。
+- 上次确认已覆盖、槽位未变且仍在 `recheck` 间隔内时，先发一次 GET。只有新快照仍在上次核验的网段且已覆盖，才省去本轮双源探测。日志标明「本轮仅查询名单」，不会顺延下次完整核验。
+- 网段变化或覆盖消失时立即重新探测，随后再读取一次最新快照做写入判断。切网、核心启动和复查到期直接执行完整核验。变更账号不会清除限流或停写保护。
 
-## 状态速查
+## 出口与写入保护
 
-| 状态 | 含义 |
+- 规则模式下确认四条 DIRECT 规则优先匹配。服务域名使用 `DOMAIN`，固定地址使用 `IP-CIDR` 或 `IP-CIDR6`。脚本传入 DIRECT，单请求超时 10 秒且禁止重定向。不能单凭请求参数证明实际路由。
+- IPIP 必须返回唯一公网 IPv4 和中国大陆归属。DNSPod 返回的公网 IPv4 必须与其同属一个 `/24`。仅 DNSPod 连接异常或 5xx 时改由 HTTPS IPW 做第二源，不向探测源发送 Po0 凭证。冲突、重定向、无效内容或限流均不会另找来源覆盖结论。
+- 先 GET，要求 Po0 也看到同一网段。已有覆盖（含其他槽位或旧无槽记录）不动。检查启用状态、容量、槽位范围与保护列表后才可能 POST。
+- POST 前持久化 6 小时停写保护。用 POST 返回的快照核对原始 `currentIp` 和目标槽位的网段，FIFO 核对是否覆盖。超时、响应丢失、5xx 或核验失败保留停写，后续触发先查询核对。不要清空状态或反复强制重试。
+- 429 按 `Retry-After` 暂停所有请求 1 分钟至 6 小时，缺省 10 分钟。其他失败从 5 分钟指数退避至 60 分钟。触发防抖 10 秒，同状态通知 6 小时去重。
+
+## 排查日志
+
+每次触发记录 UTC 时间、触发器、阶段、状态、固定原因和可用的目标槽位，等待时附下次时间。手动运行定时脚本也显示 `cron`。状态中的 `last` 保存最近记录，`code` 保留上次非跳过结果。并发忙时仅记日志，避免覆盖运行中的写入保护。日志与通知不输出原始地址、凭证、错误或响应正文。请妥善保管含明文参数的客户端备份。
+
+| 状态 | 下一步 |
 | --- | --- |
-| `WOULD_WRITE` / `WROTE` | 只读预览 / 已写入并通过回读核验。 |
-| `OK_MATCH` / `OK_OTHER_SLOT` | 目标槽已覆盖（FIFO 为白名单已覆盖）/ 当前网段已在另一槽位。 |
-| `SKIP_UNSLOTTED` | 旧版无槽记录已覆盖。 |
-| `BLOCKED_SLOT` / `BLOCKED_FULL` | 槽位缺失、无效或越界 / 白名单已满，目标槽为空。 |
-| `BLOCKED_FORBIDDEN_SLOT` / `BLOCKED_FORBID_CONFIG` | 写入触及槽位保护 / 保护列表格式无效。 |
-| `BLOCKED_TOKEN` / `BLOCKED_ENDPOINT` / `BLOCKED_DISABLED` | token 无效 / 服务地址无效 / 服务端停用白名单。 |
-| `BLOCKED_NON_CN_EXIT` / `BLOCKED_PROBE_MISMATCH` | 地理归属不符合 / 两个出口源的网段不同。 |
-| `BLOCKED_EXIT_UNVERIFIED` / `BLOCKED_EXIT_MISMATCH` | 出口查询失败或结果无效 / Po0 与探测出口的网段不同。 |
-| `WAIT_429` / `THROTTLED` | 平台限流退避 / 本轮定时任务跳过 Po0 查询。 |
-| `READ_FAILED` / `WRITE_FAILED` | 查询或写入失败，详情使用固定中文提示。 |
-| `VERIFY_FAIL` / `HALTED` | 写入结果未核验通过 / 仍在 6 小时停写期。 |
-| `SCRIPT_ERROR` | 脚本或本地状态存储异常。 |
+| `BLOCKED_CONFIG` / `BLOCKED_TOKEN` / `BLOCKED_ENDPOINT` | 确认模板与附件同版，再检查占位符、重复字段、凭证格式和服务地址。 |
+| `BLOCKED_SLOT` / `BLOCKED_FULL` / `BLOCKED_DISABLED` | 检查槽位范围、容量及平台开关。 |
+| `BLOCKED_FORBIDDEN_SLOT` / `BLOCKED_FORBID_CONFIG` | 检查目标与保护槽位列表。 |
+| `BLOCKED_EXIT_UNVERIFIED` | 按 IPIP、DNSPod 或 IPW 阶段区分 DNS、TLS、超时、HTTP 状态、IPv6 或格式问题。 |
+| `BLOCKED_NON_CN_EXIT` / `BLOCKED_PROBE_MISMATCH` / `BLOCKED_EXIT_MISMATCH` | 分别为归属不符、探测源冲突、Po0 出口不符。核对规则模式及直连优先级。 |
+| `BUSY` / `DEBOUNCED` | 已有检查运行或仍在防抖期间。 |
+| `WAIT_429` / `BACKOFF` | 限流或失败退避，等待下一次允许检查的时间。 |
+| `OK_MATCH` / `OK_OTHER_SLOT` / `SKIP_UNSLOTTED` | 已覆盖，无需写入。 |
+| `WOULD_WRITE` / `WROTE` | 只读预览或写后快照已核验。 |
+| `READ_FAILED` / `WRITE_FAILED` | 查看查询或写入阶段的固定错误分类。 |
+| `VERIFY_FAIL` / `HALTED` | 写入结果不明或停写中，等待查询核对。 |
+| `SCRIPT_ERROR` | 检查本地存储和脚本版本。 |
 
-日志和通知只输出状态码、固定分类提示及目标槽位。请妥善保管 FlClash 的模块参数与客户端备份，其中可能包含明文 token。
+## 离线验证与固定版本
 
-## 离线验证
+在仓库根目录执行以下命令。测试使用虚构响应、模拟沙箱和可控时钟，真机参数解析、实际路由和在线写入另行验证。
 
 ```sh
 node --check flclash-module/po0-whitelist.js
+node --check flclash-module/render-remote.mjs
+node --check flclash-module/harness.mjs
 node flclash-module/harness.mjs
+git diff --check
 ```
 
-测试使用虚构响应、模拟沙箱和可控时钟。真机导入、实际路由与线上写入需单独验证。
+发布分两次提交，各阶段须获得相应授权。
+
+1. **提交 A** 包含新版脚本、本地模板、生成工具、测试和说明。保留现有公开文件及独立回滚文件。将 A 的完整 40 位提交 SHA 放入 `SCRIPT_COMMIT`，执行下方命令。工具检查 A 中的脚本和模板与当前文件一致，再由本地模板生成三条固定到 A 的脚本路径。只使用命令成功生成的候选文件，重定向目标必须是独立临时文件。
+
+```sh
+mkdir -p /tmp/po0-096-local
+node flclash-module/render-remote.mjs "$SCRIPT_COMMIT" > /tmp/po0-096-local/po0-whitelist.remote.sgmodule
+```
+
+2. **提交 B** 用已核对的候选文件替换 `po0-whitelist.remote.sgmodule`，同步更新两份 README 的公开版本说明。确认三条路径都固定在 A，复跑离线验证再提交。保留独立回滚文件，禁止在公开路径写入占位符或浮动分支。
+
+两次提交都可以在本地完成。获授权推送后，确认远程脚本与提交 A 中的内容一致、公开模块与提交 B 一致，再分发导入链接。

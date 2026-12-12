@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { renderRemote } from "./render-remote.mjs";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
@@ -17,6 +18,7 @@ const api = origin => origin + "/api/firewall/" + TOKEN;
 const API = api(DEFAULT_ENDPOINT);
 const IPIP = "https://myip.ipip.net";
 const DNSPOD = "http://ipv4.ddnspod.com";
+const IPW = "https://4.ipw.cn";
 const IP = "223.5.5.18";
 const NET = "223.5.5.0/24";
 const OTHER = "223.6.6.0/24";
@@ -44,7 +46,7 @@ function fixture(replies = {}, endpoint = DEFAULT_ENDPOINT) {
   let now = START;
 
   return {
-    calls, notes, logs, mocks,
+    calls, notes, logs, mocks, storage,
     state: () => JSON.parse(storage.get(KEY)),
     advance: ms => { now += ms; },
     async run(args = {}, expectedHttp = true) {
@@ -61,6 +63,9 @@ function fixture(replies = {}, endpoint = DEFAULT_ENDPOINT) {
         const route = method + " " + options.url;
         requests.push(route);
         calls.push(route);
+        if (method === "POST" && !(JSON.parse(storage.get(KEY)).haltUntil >= now + HOURS_6)) {
+          invalid.push("POST before persistent verification guard");
+        }
         if (options.policy !== "DIRECT" || options.timeout !== 10000 || options["auto-redirect"] !== false ||
             !mocks.has(route)) {
           invalid.push("Unexpected request or HTTP options");
@@ -85,7 +90,9 @@ function fixture(replies = {}, endpoint = DEFAULT_ENDPOINT) {
       assert.deepEqual(done, ["{}"]);
       assert.deepEqual(invalid, []);
       if (!expectedHttp) assert.equal(requests.length, 0);
+      assert.ok(logs.some(line => line.startsWith("[po0-whitelist] " + new Date(now).toISOString() + " · ")));
       const output = JSON.stringify([notes, logs, [...storage]]);
+      assert.ok(!/https?:|pgnfw_|\b(?:\d{1,3}\.){3}\d{1,3}\b|PRIVATE_MARKER/i.test(output), "diagnostic leak");
       for (const secret of [TOKEN, DEFAULT_ENDPOINT, CUSTOM_ENDPOINT]) assert.equal(output.includes(secret), false);
     },
     expect(code, gets, posts) {
@@ -96,21 +103,109 @@ function fixture(replies = {}, endpoint = DEFAULT_ENDPOINT) {
   };
 }
 
-test("both modules have secure defaults, rule parity, and all triggers", () => {
-  const local = "./po0-whitelist.sgmodule";
-  const remote = "./po0-whitelist.remote.sgmodule";
-  const cdn = "https://cdn.jsdelivr.net/gh/yiyezq162/FuckPo0JiXian@main/flclash-module/po0-whitelist.js";
-  const text = moduleText(local);
-  assert.equal(moduleText(remote), text.replaceAll("script-path=po0-whitelist.js", "script-path=" + cdn));
-  assert.match(text, /^#!arguments=token:,slot:,mode:observe,forbid_slots:,endpoint:https:\/\/124\.221\.69\.228,every:2,recheck:30$/m);
-  for (const key of ["mode", "every", "recheck"]) assert.ok(text.includes(key + " = select,"));
-  assert.match(text, /^\[Rule\]\nIP-CIDR,124\.221\.69\.228\/32,DIRECT,no-resolve\nDOMAIN,myip\.ipip\.net,DIRECT\nDOMAIN,ipv4\.ddnspod\.com,DIRECT$/m);
-  assert.doesNotMatch(text, /^\[MITM\]|pgnfw_[\w-]+/m);
-  assert.match(text, /cronexp="\*\/\{\{\{every\}\}\} \* \* \* \*"/);
-  for (const trigger of ["cron", "network-changed", "engine-started"]) {
-    const line = text.split("\n").find(line => line.includes("trigger=" + trigger));
-    assert.ok(line?.includes("script-path=po0-whitelist.js, timeout=30"));
+const local = moduleText("./po0-whitelist.sgmodule");
+const fixturePin = "f".repeat(40);
+const remote = renderRemote(local, fixturePin);
+const published = moduleText("./po0-whitelist.remote.sgmodule");
+const rollback = moduleText("./po0-whitelist.rollback-5032509.sgmodule");
+const triggers = ["cron", "network-changed", "engine-started"];
+
+// Model the two declaration namespaces independently, including saved values.
+function render(text, saved = {}) {
+  const values = new Map();
+  const replace = (key, value, pattern) => {
+    assert.ok(!values.has(key), "duplicate declaration");
+    values.set(key, saved[key] ?? value);
+    text = text.replaceAll(pattern, () => values.get(key));
+  };
+  for (const item of /^#!arguments=(.+)$/m.exec(text)[1].split(",")) {
+    const i = item.indexOf(":");
+    const key = item.slice(0, i);
+    replace(key, item.slice(i + 1), "{{{" + key + "}}}");
+  }
+  for (const [, key, value] of text.matchAll(/^(\w+) = select,([^,]+)/gm)) {
+    replace(key, value, "{" + key + "}");
+  }
+  const lines = text.split("\n").filter(line => line.startsWith("po0-"));
+  assert.equal(lines.length, 3);
+  return lines.map((line, index) => {
+    assert.ok(!/[{}]/.test(line), "unresolved template");
+    assert.ok(line.includes(index ? "type=event, event-name=" + triggers[index] + "," :
+      'type=cron, cronexp="*/' + values.get("every") + ' * * * *"'));
+    const argument = /, argument="([^"]+)"$/.exec(line)[1];
+    assert.ok(argument.startsWith("trigger=" + triggers[index] + "&"));
+    return argument;
+  });
+}
+
+test("published and rollback modules have three real pins, no release placeholders or floating code", () => {
+  for (const text of [published, rollback]) {
+    const pins = Array.from(text.matchAll(/script-path=https:\/\/cdn\.jsdelivr\.net\/gh\/yiyezq162\/FuckPo0JiXian@(5032509|[a-f0-9]{40})\/flclash-module\/po0-whitelist\.js,/g), m => m[1]);
+    assert.equal(pins.length, 3);
+    assert.equal(new Set(pins).size, 1);
+    assert.equal(text.split("script-path=").length, 4);
+    if (text === rollback || pins[0] === "5032509") {
+      assert.equal(pins[0], "5032509");
+      assert.equal(text.split("argument={{{token}}}|{{{slot}}}|{{{endpoint}}}|{{{dry}}}").length, 4);
+    } else {
+      assert.equal(text, renderRemote(local, pins[0]));
+    }
+  }
+});
+
+test("renderer rejects short, floating and placeholder pins and incomplete templates", () => {
+  for (const pin of ["", "main", "5032509", "__PO0_COMMIT__", "g".repeat(40)]) {
+    assert.throws(() => renderRemote(local, pin));
+  }
+  assert.throws(() => renderRemote(local.replace("script-path=po0-whitelist.js", "script-path=other.js"), fixturePin));
+});
+
+test("local and generated remote have identical secure defaults, DIRECT rules and all three triggers", () => {
+  const cdn = "https://cdn.jsdelivr.net/gh/yiyezq162/FuckPo0JiXian@" + fixturePin + "/flclash-module/po0-whitelist.js";
+  assert.equal(remote, local.replaceAll("script-path=po0-whitelist.js", "script-path=" + cdn));
+  assert.match(local, /^#!arguments=token:,slot:,endpoint:https:\/\/124\.221\.69\.228,forbid_slots:,dry:false$/m);
+  for (const [key, value] of [["mode", "observe"], ["every", "2"], ["recheck", "30"]]) {
+    assert.ok(local.includes(key + " = select," + value + ","));
+  }
+  assert.match(local, /^\[Rule\]\nIP-CIDR,124\.221\.69\.228\/32,DIRECT,no-resolve\nDOMAIN,myip\.ipip\.net,DIRECT\nDOMAIN,ipv4\.ddnspod\.com,DIRECT\nDOMAIN,4\.ipw\.cn,DIRECT$/m);
+  assert.doesNotMatch(local, /^\[MITM\]|pgnfw_[\w-]+/m);
+  assert.match(local, /cronexp="\*\/\{every\} \* \* \* \*"/);
+  for (const line of local.split("\n").filter(line => line.startsWith("po0-"))) {
+    assert.ok(line.includes("script-path=po0-whitelist.js, timeout=60"));
     assert.ok(line.endsWith('&token={{{token}}}"'));
+  }
+  assert.deepEqual(render(local), render(remote));
+});
+
+test("5700X saved slot 2, every 1, mode write, no saved dry, all named templates and triggers", async () => {
+  const saved = { slot: "2", every: "1", mode: "write", token: TOKEN };
+  const route = "POST " + API + "/add?slot=2";
+  const templates = [local, remote];
+  // The first release commit still carries the previous positional public module.
+  if (published.includes('argument="trigger=')) templates.push(published);
+  for (const text of templates) {
+    for (const [index, arg] of render(text, saved).entries()) {
+      const f = fixture({ [route]: response(snapshot([row(2)])) });
+      await f.run(arg);
+      f.expect("WROTE", 1, 1);
+      assert.equal(f.calls.at(-1), route);
+      assert.equal(f.state().last.trigger, triggers[index]);
+      assert.ok(f.logs[0].includes("槽位 2"));
+      assert.ok(arg.includes("&every=1&") && arg.includes("&dry=false&"));
+    }
+    for (const settings of [{ mode: "observe" }, { dry: "true" }, { dry: "1" }]) {
+      for (const arg of render(text, { ...saved, ...settings })) {
+        const f = fixture();
+        await f.run(arg);
+        f.expect("WOULD_WRITE", 1, 0);
+      }
+    }
+  }
+  for (const arg of render(local, { token: TOKEN, slot: "0" })) {
+    const f = fixture();
+    await f.run(arg);
+    f.expect("WOULD_WRITE", 1, 0);
+    assert.ok(f.logs[0].includes("槽位 0"));
   }
 });
 
@@ -172,9 +267,14 @@ test("custom endpoint is used for both API requests", async () => {
 test("pasted full URL supplies host and token, and query cannot override settings", async () => {
   const f = fixture({}, CUSTOM_ENDPOINT);
   await f.run({ mode: "write", endpoint: DEFAULT_ENDPOINT,
-    token: CUSTOM_ENDPOINT + "/api/firewall/" + TOKEN + "/add?slot=2&mode=observe" });
+    token: CUSTOM_ENDPOINT + "/api/firewall/" + TOKEN + "/add?slot=4" });
   f.expect("WROTE", 1, 1);
   assert.equal(f.calls.at(-1), "POST " + api(CUSTOM_ENDPOINT) + "/add?slot=4");
+  for (const query of ["?slot=2&mode=observe", "?slot=2", "?slot=4&dry=true", "?slot=4&mode=write"]) {
+    const conflict = fixture({}, CUSTOM_ENDPOINT);
+    await conflict.run({ mode: "write", token: api(CUSTOM_ENDPOINT) + "/add" + query }, false);
+    assert.ok(conflict.state().code.startsWith("BLOCKED_"));
+  }
 });
 
 test("named settings accept a bare token before the other arguments", async () => {
@@ -184,12 +284,9 @@ test("named settings accept a bare token before the other arguments", async () =
 });
 
 test("rendered module arguments preserve comma-separated protections", async () => {
-  const text = moduleText("./po0-whitelist.sgmodule");
-  const template = /^po0-check = .*argument="([^"]+)"$/m.exec(text)[1];
-  const fields = { mode: "write", slot: "4", endpoint: DEFAULT_ENDPOINT,
-    forbid_slots: "2, 4", recheck: "30", token: TOKEN };
+  const [argument] = render(local, { mode: "write", slot: "4", forbid_slots: "2, 4", token: TOKEN });
   const f = fixture();
-  await f.run(template.replace(/\{\{\{(\w+)\}\}\}/g, (_, key) => fields[key]), false);
+  await f.run(argument, false);
   f.expect("BLOCKED_FORBIDDEN_SLOT", 0, 0);
 });
 
@@ -345,20 +442,86 @@ test("repeated rejected writes preserve exponential backoff", async () => {
   assert.equal(f.state().nextTry, START + 15 * MINUTE);
 });
 
-test("steady cron probes the exit but skips Po0 until recheck for both OK states", async () => {
+test("covered cron reads the current list every time, repeating probes at the original recheck deadline", async () => {
   for (const slot of [0, 4]) {
     const f = fixture({ ["GET " + API]: response(snapshot([row(slot)])) });
     await f.run({ trigger: "cron" });
     const code = slot === 0 ? "OK_OTHER_SLOT" : "OK_MATCH";
     f.advance(2 * MINUTE);
     await f.run({ trigger: "cron" });
-    f.expect(code, 1, 0);
-    assert.equal(f.calls.length, 5);
-    assert.ok(f.logs.at(-1).endsWith("THROTTLED"));
+    f.expect(code, 2, 0);
+    assert.equal(f.calls.length, 4);
+    assert.equal(f.state().verifiedAt, START);
+    assert.ok(f.logs.at(-1).includes("本轮仅查询名单"));
     f.advance(28 * MINUTE);
     await f.run({ trigger: "cron" });
-    f.expect(code, 2, 0);
+    f.expect(code, 3, 0);
+    assert.equal(f.calls.length, 7);
+    assert.equal(f.state().verifiedAt, START + 30 * MINUTE);
   }
+});
+
+test("same slot and network never reuse coverage across token, account link or endpoint changes", async () => {
+  const otherToken = TOKEN + "_second";
+  const next = API + "_second";
+  for (const [settings, url] of [[{ token: otherToken }, next], [{ token: next }, next],
+    [{ endpoint: CUSTOM_ENDPOINT }, api(CUSTOM_ENDPOINT)], [{ token: api(CUSTOM_ENDPOINT) }, api(CUSTOM_ENDPOINT)]]) {
+    const f = fixture({ ["GET " + API]: response(snapshot([row(4)])), ["GET " + url]: response(snapshot([row(0)])) });
+    await f.run({ trigger: "cron" });
+    f.expect("OK_MATCH", 1, 0);
+    f.advance(MINUTE);
+    await f.run({ trigger: "cron", ...settings });
+    f.expect("OK_OTHER_SLOT", 1, 0);
+    assert.equal(f.calls.filter(call => call === "GET " + url).length, 1);
+    assert.equal(f.state().verifiedAt, START);
+    f.mocks.set("GET " + url, response(snapshot()));
+    f.advance(MINUTE);
+    await f.run({ trigger: "cron", ...settings });
+    f.expect("WOULD_WRITE", 1, 0);
+    assert.equal(f.calls.at(-1), "GET " + url);
+    assert.equal(f.calls.filter(call => call === "GET " + IPIP).length, 2);
+    assert.equal(f.calls.filter(call => call === "GET " + DNSPOD).length, 2);
+  }
+});
+
+test("a fresh cron miss cannot authorize writes without fresh agreeing probes and pre-write GET", async () => {
+  for (const mismatch of [true, false]) {
+    const f = fixture({ ["GET " + API]: response(snapshot([row(4)])) });
+    await f.run({ trigger: "cron", mode: "write" });
+    f.advance(MINUTE);
+    f.mocks.set("GET " + API, response(snapshot()));
+    if (mismatch) f.mocks.set("GET " + DNSPOD, response("223.5.6.1"));
+    await f.run({ trigger: "cron", mode: "write" });
+    if (mismatch) f.expect("BLOCKED_PROBE_MISMATCH", 2, 0);
+    else {
+      f.expect("WROTE", 3, 1);
+      assert.deepEqual(f.calls.slice(3).map(call => call === "GET " + API ? "read" :
+        call.startsWith("POST ") ? "write" : "probe"), ["read", "probe", "probe", "read", "write"]);
+    }
+  }
+});
+
+test("fresh account reads surface errors and retain cross-account 429 and uncertain-write guards", async () => {
+  const alt = api(CUSTOM_ENDPOINT);
+  for (const status of [401, 429]) {
+    const f = fixture({ ["GET " + API]: response(snapshot([row(4)])), ["GET " + alt]: response("", status) });
+    await f.run({ trigger: "cron" });
+    f.advance(MINUTE);
+    await f.run({ trigger: "cron", endpoint: CUSTOM_ENDPOINT });
+    f.expect(status === 429 ? "WAIT_429" : "READ_FAILED", 1, 0);
+    f.advance(MINUTE);
+    await f.run({ trigger: "cron", mode: "write" }, false);
+  }
+  const f = fixture({ ["POST " + API + "/add?slot=4"]: response("", 503), ["GET " + alt]: response(snapshot()) });
+  await f.run({ trigger: "cron", mode: "write" });
+  f.advance(5 * MINUTE);
+  f.mocks.set("GET " + API, response(snapshot([row(4)])));
+  await f.run({ trigger: "cron", mode: "write" });
+  f.expect("OK_MATCH", 2, 1);
+  f.advance(MINUTE);
+  await f.run({ trigger: "cron", mode: "write", endpoint: CUSTOM_ENDPOINT });
+  f.expect("HALTED", 2, 1);
+  assert.equal(f.state().haltUntil, START + HOURS_6);
 });
 
 test("10-second debounce and in-flight trigger suppression", async () => {
@@ -395,4 +558,181 @@ test("server error bodies cannot leak tokens and HTTP status still has a Chinese
   await f.run({ mode: "write" });
   f.expect("READ_FAILED", 1, 0);
   assert.ok(f.notes[0].endsWith("HTTP 403，请检查 token 和白名单权限"));
+});
+
+test("legacy four fields preserve explicit write, dry, slot 0 and fail closed on incomplete settings", async () => {
+  for (const dry of ["false", "0", "true", "1"]) {
+    const f = fixture();
+    await f.run([TOKEN, "4", DEFAULT_ENDPOINT, dry].join("|"));
+    const preview = dry === "true" || dry === "1";
+    f.expect(preview ? "WOULD_WRITE" : "WROTE", 1, preview ? 0 : 1);
+    assert.equal(f.state().last.trigger, "legacy");
+  }
+  const route = "POST " + API + "/add?slot=0";
+  const f = fixture({ [route]: response(snapshot([row(0)])) });
+  await f.run([TOKEN, "0", DEFAULT_ENDPOINT, "false"].join("|"));
+  f.expect("WROTE", 1, 1);
+  for (const tail of ["", "|", "|false|true", "|{{{dry}}}", "|FALSE&dry=1", "|off"]) {
+    const f = fixture();
+    await f.run([TOKEN, "4", DEFAULT_ENDPOINT].join("|") + tail, false);
+    f.expect("BLOCKED_CONFIG", 0, 0);
+  }
+});
+
+test("legacy slots are numeric only, FIFO needs named explicit write and dry off", async () => {
+  for (const slot of ["", " ", "fifo", "FiFo", "%66ifo"]) {
+    for (const dry of ["false", "0", "true"]) {
+      const f = fixture();
+      await f.run([TOKEN, slot, DEFAULT_ENDPOINT, dry].join("|"), false);
+      f.expect("BLOCKED_SLOT", 0, 0);
+    }
+  }
+  for (const slot of [0, 2]) {
+    const route = "POST " + API + "/add?slot=" + slot;
+    const f = fixture({ [route]: response(snapshot([row(slot)])) });
+    await f.run([TOKEN, slot, DEFAULT_ENDPOINT, "false"].join("|"));
+    f.expect("WROTE", 1, 1);
+    assert.equal(f.calls.at(-1), route);
+  }
+  for (const settings of [{}, { mode: "observe" }, { mode: "write", dry: "true" }]) {
+    const f = fixture();
+    await f.run({ slot: "fifo", ...settings });
+    f.expect("WOULD_WRITE", 1, 0);
+  }
+});
+
+test("duplicates, injection, unresolved values, stray delimiters, bad escaping and invalid settings block dispatch", async () => {
+  const [valid] = render(local, { mode: "write", token: TOKEN, slot: "4" });
+  for (const arg of [
+    ...["&dry=true", "&slot=2", "&mode=observe", "&", "&unknown=1", "&invalid", "&token=" + TOKEN].map(s => valid + s),
+    ...["mode", "dry", "forbid_slots", "endpoint", "recheck", "slot", "trigger", "every", "token"].map(key =>
+      valid.replace(new RegExp(key + "=[^&]*"), key + "={{{" + key + "}}}")),
+    valid.replace("dry=false", "dry=%"), valid.replace("dry=false", "dry="),
+    valid.replace("mode=write", "mode=WRITE"), valid.replace("every=2", "every=0"),
+    valid.replace("recheck=30", "recheck=-1"), valid.replace("trigger=cron", "trigger=PRIVATE_MARKER"),
+    valid.replace("forbid_slots=", "forbid_slots=4,,5"), valid.replace("slot=4", "slot=4%26mode=write"),
+    valid.replace(TOKEN, "PRIVATE_MARKER"), valid.replace(TOKEN, ""), valid.replace("slot=4", "slot=4|true"),
+    valid.replace(DEFAULT_ENDPOINT, "https://[::::]"), valid.replace(DEFAULT_ENDPOINT, "https://a..b"),
+    valid.replace(DEFAULT_ENDPOINT, "https://999.1.2.3"), valid.replace(DEFAULT_ENDPOINT, ""),
+    valid.replace(DEFAULT_ENDPOINT, CUSTOM_ENDPOINT).replace(TOKEN, API),
+    valid.replace(TOKEN, API + "/add?slot=4&dry=1")
+  ]) {
+    const f = fixture();
+    await f.run(arg, false);
+    assert.ok(f.state().code.startsWith("BLOCKED_"));
+    assert.equal(f.state().last.stage, "config");
+  }
+});
+
+test("IPIP punctuation, BOM and spacing variants still require one public mainland exit", async () => {
+  for (const body of ["\ufeff当前IP: " + IP + "，来自：中国 浙江\r\n", "当前 IP：" + IP + "来自于: 中国 浙江"]) {
+    const f = fixture({ ["GET " + IPIP]: response(body) });
+    await f.run({ mode: "write" });
+    f.expect("WROTE", 1, 1);
+  }
+  for (const body of [geo() + " " + geo(), geo() + " " + IP, "<html>" + geo() + "</html>",
+    geo("2001:db8::1"), geo("127.0.0.1"), geo(IP, "中国 臺灣"), "PRIVATE_MARKER " + API, "当前 IP：" + IP]) {
+    const f = fixture({ ["GET " + IPIP]: response(body) });
+    await f.run({ mode: "write" });
+    assert.ok(f.state().code.startsWith("BLOCKED_"));
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.state().last.stage, "IPIP");
+  }
+});
+
+test("IPW replaces only an unavailable DNSPod, never disagreement or invalid IPv4", async () => {
+  for (const dns of [{ error: new Error("the request timed out " + API) }, response("PRIVATE_MARKER", 502)]) {
+    for (const [ipw, code] of [[response(IP), "WROTE"], [response("223.5.6.1"), "BLOCKED_PROBE_MISMATCH"],
+      [response("PRIVATE_MARKER"), "BLOCKED_EXIT_UNVERIFIED"], [response("", 429), "WAIT_429"],
+      [{ error: new Error("PRIVATE_MARKER " + API) }, "BLOCKED_EXIT_UNVERIFIED"]]) {
+      const f = fixture({ ["GET " + DNSPOD]: dns, ["GET " + IPW]: ipw });
+      await f.run({ mode: "write" });
+      f.expect(code, code === "WROTE" ? 1 : 0, code === "WROTE" ? 1 : 0);
+      assert.ok(f.logs[0].includes("DNSPod") && f.logs[0].includes("IPW"));
+    }
+  }
+  for (const [source, reply] of [[DNSPOD, response("", 429)], [DNSPOD, response("PRIVATE_MARKER", 301)],
+    [DNSPOD, response("223.5.6.1")], [DNSPOD, response("10.0.0.1")], [IPIP, response("", 503)],
+    [IPIP, { error: new Error("all DNS requests failed " + API) }]]) {
+    const f = fixture({ ["GET " + source]: reply });
+    await f.run({ mode: "write" });
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.state().last.stage, source === DNSPOD ? "DNSPod" : "IPIP");
+    assert.ok(f.state().last.cause);
+  }
+});
+
+test("uncertain POST and lost responses reconcile by GET without duplicate POST", async () => {
+  for (const lost of [{ error: new Error("the request timed out " + API) }, response("PRIVATE_MARKER", 503),
+    response("PRIVATE_MARKER", 408), response("PRIVATE_MARKER"), response(snapshot([row(4)]), 302)]) {
+    const f = fixture({ ["POST " + API + "/add?slot=4"]: lost });
+    await f.run({ mode: "write" });
+    f.expect("VERIFY_FAIL", 1, 1);
+    assert.equal(f.state().haltUntil, START + HOURS_6);
+    assert.equal(f.state().last.stage, lost.status === 200 ? "verify" : "post");
+    f.advance(5 * MINUTE);
+    await f.run({ mode: "write" });
+    f.expect("HALTED", 2, 1);
+    f.mocks.set("GET " + API, response(snapshot([row(4)])));
+    f.advance(MINUTE);
+    await f.run({ mode: "write" });
+    f.expect("OK_MATCH", 3, 1);
+  }
+});
+
+test("every skip is logged with time, trigger, stage and cause without changing the active lock or result", async () => {
+  const f = fixture({ ["GET " + IPIP]: response("PRIVATE_MARKER") });
+  await Promise.all([f.run(), f.run({ trigger: "engine-started" }, false)]);
+  assert.ok(f.logs[0].includes("engine-started · schedule") && f.logs[0].includes("BUSY"));
+  f.advance(MINUTE);
+  await f.run({ trigger: "cron" }, false);
+  f.expect("BLOCKED_EXIT_UNVERIFIED", 0, 0);
+  assert.equal(f.state().last.code, "BACKOFF");
+  assert.equal(f.state().last.trigger, "cron");
+  assert.equal(f.state().last.time, new Date(START + MINUTE).toISOString());
+  assert.equal(f.logs.length, 3);
+  assert.equal(f.notes.length, 1);
+  const next = fixture();
+  await next.run();
+  await next.run({}, false);
+  assert.equal(next.state().last.code, "DEBOUNCED");
+  assert.ok(next.state().last.cause);
+});
+
+test("bad state does not dispatch, and old v2 cooldown survives upgrade without retaining literal network", async () => {
+  const f = fixture();
+  for (const bad of ["{", "[]", "null"]) {
+    f.storage.set(KEY, bad);
+    await f.run({ mode: "write" }, false);
+    assert.ok(f.logs.at(-1).includes("state") && f.logs.at(-1).includes("SCRIPT_ERROR"));
+  }
+  f.storage.set(KEY, JSON.stringify({ lastC24: NET, haltUntil: START + HOURS_6 }));
+  await f.run({ mode: "write" });
+  f.expect("HALTED", 1, 0);
+});
+
+test("coincident rendered write triggers share one POST, then reconcile through GET", async () => {
+  const args = render(local, { mode: "write", slot: "2", every: "1", token: TOKEN });
+  const route = "POST " + API + "/add?slot=2";
+  const f = fixture({ [route]: response(snapshot([row(2)])) });
+  await Promise.all(args.map((arg, index) => f.run(arg, index === 0)));
+  f.expect("WROTE", 1, 1);
+  assert.equal(f.logs.filter(line => line.includes("BUSY")).length, 2);
+  f.advance(MINUTE);
+  f.mocks.set("GET " + API, response(snapshot([row(2)])));
+  await f.run(args[0]);
+  f.expect("OK_MATCH", 2, 1);
+});
+
+test("write guard storage failure prevents dispatch even after successful exit and read", async () => {
+  const f = fixture();
+  const save = f.storage.set.bind(f.storage);
+  f.storage.set = (key, value) => {
+    if (JSON.parse(value).haltUntil) throw new Error("PRIVATE_MARKER " + API);
+    return save(key, value);
+  };
+  await f.run({ mode: "write" });
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls.at(-1), "GET " + API);
+  assert.ok(f.logs.at(-1).includes("SCRIPT_ERROR"));
 });
