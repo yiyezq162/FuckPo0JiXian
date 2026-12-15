@@ -106,7 +106,7 @@ function fixture(replies = {}, endpoint = DEFAULT_ENDPOINT) {
 const local = moduleText("./po0-whitelist.sgmodule");
 const fixturePin = "f".repeat(40);
 const remote = renderRemote(local, fixturePin);
-const published = moduleText("./po0-whitelist.remote.sgmodule");
+const published = moduleText("./po0-whitelist.legacy-16bf5e0.sgmodule");
 const rollback = moduleText("./po0-whitelist.rollback-5032509.sgmodule");
 const triggers = ["cron", "network-changed", "engine-started"];
 
@@ -138,7 +138,7 @@ function render(text, saved = {}) {
   });
 }
 
-test("published and rollback modules have three real pins, no release placeholders or floating code", () => {
+test("frozen legacy and rollback modules have three real pins, no release placeholders or floating code", () => {
   for (const text of [published, rollback]) {
     const pins = Array.from(text.matchAll(/script-path=https:\/\/cdn\.jsdelivr\.net\/gh\/yiyezq162\/FuckPo0JiXian@(5032509|[a-f0-9]{40})\/flclash-module\/po0-whitelist\.js,/g), m => m[1]);
     assert.equal(pins.length, 3);
