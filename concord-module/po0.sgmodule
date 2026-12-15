@@ -1,0 +1,13 @@
+#!name=Po0 Whitelist
+#!desc=启动、网络变化及定时检查当前 IPv4 /24 白名单。
+#!arguments=token:,slot:auto
+#!arguments-desc=token 填写单个 Po0 防火墙令牌。slot 默认 auto 自动轮换，填写从 0 开始的整数可固定槽位并替换其中的其他网段。
+
+[Rule]
+IP-CIDR,124.221.69.228/32,DIRECT,no-resolve
+
+[Script]
+Po0 Network = type=event,event-name=network-changed,script-path=po0.js,argument="{{{token}}}|{{{slot}}}",timeout=21
+Po0 Startup = type=event,event-name=engine-started,script-path=po0.js,argument="{{{token}}}|{{{slot}}}",timeout=21
+# 桌面端可将 cronexp 改为 "0 */5 * * * *"（每 5 分钟）。
+Po0 Check = type=cron,cronexp="*/30 * * * * *",script-path=po0.js,argument="{{{token}}}|{{{slot}}}",timeout=21
